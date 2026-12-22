@@ -165,6 +165,18 @@ class _SwitchingManager:
     def checkpoint_path(self):
         return None
 
+    @property
+    def selected_generation(self) -> str:
+        return "v4"
+
+    @property
+    def selected_voice_caption_supported(self) -> bool:
+        return True
+
+    @property
+    def selected_meanflow(self) -> bool:
+        return False
+
 
 def test_model_endpoint_remembers_only_loaded_checkpoint(profile_file, monkeypatch):
     monkeypatch.setattr(main.settings, "checkpoint", None)

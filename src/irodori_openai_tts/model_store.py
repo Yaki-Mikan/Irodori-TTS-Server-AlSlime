@@ -52,7 +52,7 @@ class CheckpointSource:
 
 def checkpoint_source(checkpoint: str) -> CheckpointSource:
     """本家 download_hf_checkpoint と同じ分解（owner/repo または owner/repo/subfolder）。"""
-    from irodori_tts.inference_runtime import _split_hf_checkpoint_source
+    from irodori_tts.checkpoint import _split_hf_checkpoint_source
 
     repo_id, subfolder = _split_hf_checkpoint_source(checkpoint)
     if subfolder is None:

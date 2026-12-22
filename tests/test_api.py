@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import threading
 from io import BytesIO
 
@@ -12,14 +13,24 @@ import torch
 from fastapi.testclient import TestClient
 
 from irodori_openai_tts import app as main
-from irodori_openai_tts.runtime import RuntimeInUseError, RuntimeLoadTimeoutError
+from irodori_openai_tts.runtime import (
+    RuntimeGenerationChangedError,
+    RuntimeInUseError,
+    RuntimeLoadTimeoutError,
+)
 from irodori_openai_tts.voices import VoiceRegistry
-from irodori_tts.inference_runtime import SamplingResult
+from irodori_tts.inference_runtime import SamplingResult as SamplingResultV5
+from irodori_tts_v4.inference_runtime import SamplingResult as SamplingResultV4
+
+V4_SMALL = "Aratako/Irodori-TTS-v4-Small"
+V5_SMALL = "Aratako/Irodori-TTS-v5-Small"
+V5_SMALL_MF = "Aratako/Irodori-TTS-v5-Small-MF"
 
 
 class FakeRuntime:
-    def __init__(self, exc: BaseException | None = None) -> None:
+    def __init__(self, exc: BaseException | None = None, generation: str = "v5") -> None:
         self.exc = exc
+        self.generation = generation
         self.requests = []
         self.texts: list[str] = []
         self.thread_ids: list[int] = []
@@ -33,7 +44,8 @@ class FakeRuntime:
         if log_fn is not None:
             log_fn("fake synthesize")
         audio = torch.zeros(1, max(1, len(req.text)) * 10)
-        return SamplingResult(
+        result_type = SamplingResultV5 if self.generation == "v5" else SamplingResultV4
+        return result_type(
             audio=audio,
             audios=[audio],
             sample_rate=1000,
@@ -49,10 +61,13 @@ class FakeRuntimeManager:
         self,
         runtime=None,
         exc: BaseException | None = None,
-        selected_checkpoint: str = "Aratako/Irodori-TTS-v4-Small",
+        selected_checkpoint: str = V5_SMALL,
+        loaded_generation: str | None = None,
     ) -> None:
         self.runtime = runtime
         self.exc = exc
+        # 読み込み済みのランタイムの世代。None は選んでいるモデルと同じ。
+        self.loaded_generation = loaded_generation
         self.checkpoint_path = None
         self.is_loaded = runtime is not None
         self.is_loading = exc is not None
@@ -61,10 +76,31 @@ class FakeRuntimeManager:
         self.switched: list[tuple[str, bool]] = []
         self.unload_calls = 0
 
-    def get(self):
+    def _entry(self):
+        return main.catalog_entry(self.selected_checkpoint)
+
+    @property
+    def selected_generation(self) -> str:
+        entry = self._entry()
+        return "v4" if entry is None else entry.generation
+
+    @property
+    def selected_voice_caption_supported(self) -> bool:
+        entry = self._entry()
+        return True if entry is None else entry.voice_caption_supported
+
+    @property
+    def selected_meanflow(self) -> bool:
+        entry = self._entry()
+        return False if entry is None else entry.meanflow
+
+    def get(self, generation=None):
         self.thread_ids.append(threading.get_ident())
         if self.exc is not None:
             raise self.exc
+        loaded = self.loaded_generation or self.selected_generation
+        if generation is not None and generation != loaded:
+            raise RuntimeGenerationChangedError()
         return self.runtime
 
     def unload(self):
@@ -740,7 +776,7 @@ def test_speech_stream_format_sse_releases_slot_before_yielding_chunk(monkeypatc
 
     async def run_test():
         response = main._stream_speech_response(
-            main.SamplingRequest(text="こんにちは。", no_ref=True),
+            main.SamplingRequestV4(text="こんにちは。", no_ref=True),
             ["こんにちは。"],
             "wav",
             0.0,
@@ -767,7 +803,7 @@ def test_speech_stream_format_sse_holds_slot_until_cancelled_synthesis_finishes(
                     release_synthesis.wait(), main_thread_loop
                 ).result()
                 audio = torch.zeros(1, max(1, len(req.text)) * 10)
-                return SamplingResult(
+                return SamplingResultV4(
                     audio=audio,
                     audios=[audio],
                     sample_rate=1000,
@@ -780,7 +816,7 @@ def test_speech_stream_format_sse_holds_slot_until_cancelled_synthesis_finishes(
         monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(runtime=SlowRuntime()))
 
         response = main._stream_speech_response(
-            main.SamplingRequest(text="こんにちは。", no_ref=True),
+            main.SamplingRequestV4(text="こんにちは。", no_ref=True),
             ["こんにちは。"],
             "wav",
             0.0,
@@ -1090,6 +1126,7 @@ def test_empty_cache_due_counts_failed_syntheses(monkeypatch):
     request = main._build_sampling_request(
         main.SpeechRequest(model="irodori-tts", input="こんにちは。", voice="none"),
         main.VoiceSpec(voice_id="none", no_ref=True),
+        "v5",
     )
 
     for _ in range(2):
@@ -1099,7 +1136,8 @@ def test_empty_cache_due_counts_failed_syntheses(monkeypatch):
     assert released == [runtime]
 
 
-def test_openai_speed_maps_to_inverse_duration_scale():
+@pytest.mark.parametrize("generation", ["v4", "v5"])
+def test_openai_speed_maps_to_inverse_duration_scale(generation):
     payload = main.SpeechRequest(
         model="irodori-tts",
         input="こんにちは。",
@@ -1108,7 +1146,7 @@ def test_openai_speed_maps_to_inverse_duration_scale():
     )
     voice = main.VoiceSpec(voice_id="none", no_ref=True)
 
-    request = main._build_sampling_request(payload, voice)
+    request = main._build_sampling_request(payload, voice, generation)
 
     assert request.duration_scale == 0.8
 
@@ -1286,7 +1324,11 @@ def _stub_model_store(monkeypatch, downloaded: set[str], codec_downloaded: bool 
 
 
 def test_runtime_models_lists_catalog_with_download_state(monkeypatch):
-    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(runtime=FakeRuntime()))
+    monkeypatch.setattr(
+        main,
+        "runtime_manager",
+        FakeRuntimeManager(runtime=FakeRuntime(generation="v4"), selected_checkpoint=V4_SMALL),
+    )
     monkeypatch.setattr(main, "model_downloader", FakeDownloader())
     _stub_model_store(monkeypatch, {"Aratako/Irodori-TTS-v4-Small"})
 
@@ -1388,7 +1430,11 @@ def test_delete_runtime_model(monkeypatch):
     client = TestClient(main.app)
 
     # ロード中のモデルは消せない。
-    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(runtime=FakeRuntime()))
+    monkeypatch.setattr(
+        main,
+        "runtime_manager",
+        FakeRuntimeManager(runtime=FakeRuntime(generation="v4"), selected_checkpoint=V4_SMALL),
+    )
     loaded = client.post(
         "/v1/runtime/models/delete", json={"checkpoint": "Aratako/Irodori-TTS-v4-Small"}
     )
@@ -1415,3 +1461,480 @@ def test_delete_runtime_model(monkeypatch):
     assert ok.status_code == 200
     assert deleted == ["Aratako/Irodori-TTS-v4-Small"]
     assert ok.json()["object"] == "list"
+
+
+# ---- フォーク追加分: モデルの世代（v4 / v5） ----
+
+
+def _speech(monkeypatch, body: dict, checkpoint: str = V5_SMALL, loaded_generation: str | None = None):
+    generation = main.catalog_entry(checkpoint).generation
+    runtime = FakeRuntime(generation=loaded_generation or generation)
+    monkeypatch.setattr(
+        main,
+        "runtime_manager",
+        FakeRuntimeManager(
+            runtime=runtime, selected_checkpoint=checkpoint, loaded_generation=loaded_generation
+        ),
+    )
+    response = TestClient(main.app).post(
+        "/v1/audio/speech", json={"model": "irodori-tts", "input": "こんにちは。", **body}
+    )
+    return response, runtime
+
+
+@pytest.mark.parametrize(
+    ("server_default", "request_options", "expected_steps"),
+    [
+        (None, {}, None),
+        (None, {"irodori": {"num_steps": None}}, None),
+        (40, {}, 40),
+        (4, {}, 4),
+        (None, {"num_steps": 8}, 8),
+        (40, {"num_steps": 8}, 8),
+        (40, {"irodori": {"num_steps": 4}}, 4),
+        (40, {"num_steps": 8, "irodori": {"num_steps": 1}}, 1),
+        (40, {"num_steps": 8, "irodori": {"num_steps": None}}, 8),
+    ],
+)
+def test_v5_sampling_step_precedence(monkeypatch, server_default, request_options, expected_steps):
+    monkeypatch.setattr(main.settings, "default_num_steps", server_default)
+
+    response, runtime = _speech(monkeypatch, {"voice": "none", **request_options})
+
+    assert response.status_code == 200
+    assert len(runtime.requests) == 1
+    assert runtime.requests[0].num_steps == expected_steps
+
+
+def test_v5_passes_conditions_and_guidance_to_the_request(monkeypatch):
+    response, runtime = _speech(
+        monkeypatch,
+        {
+            "voice": "none",
+            "irodori": {
+                "voice_caption": "落ち着いた大人の男性の声。",
+                "style_caption": "明るく元気に話す。",
+                "cfg_scale_voice": 2.0,
+                "cfg_scale_style": 4.0,
+                "cfg_scale_tag": 6.0,
+                "cfg_min_t_tag": 0.6,
+                "speaker_uncond_mode": "noise",
+                "max_voice_len": 64,
+                "max_style_len": 32,
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    request = runtime.requests[0]
+    assert isinstance(request, main.SamplingRequestV5)
+    assert request.voice_caption == "落ち着いた大人の男性の声。"
+    assert request.style_caption == "明るく元気に話す。"
+    assert (request.cfg_scale_voice, request.cfg_scale_style, request.cfg_scale_tag) == (2, 4, 6)
+    assert request.cfg_min_t_tag == 0.6
+    assert request.cfg_min_t_voice == main.SamplingRequestV5(text="").cfg_min_t_voice
+    assert request.speaker_uncond_mode == "noise"
+    assert (request.max_voice_len, request.max_style_len) == (64, 32)
+    assert request.uses_speaker is False
+
+
+def test_v5_guidance_defaults_follow_the_settings(monkeypatch):
+    monkeypatch.setattr(main.settings, "default_cfg_scale_style", 1.5)
+
+    response, runtime = _speech(monkeypatch, {"voice": "none"})
+
+    assert response.status_code == 200
+    request = runtime.requests[0]
+    assert request.cfg_scale_style == 1.5
+    assert request.cfg_scale_voice == main.settings.default_cfg_scale_voice
+    assert request.cfg_scale_tag == main.settings.default_cfg_scale_tag
+    # Unset: the request leaves the limit to the checkpoint.
+    assert request.max_seconds is None
+    assert request.num_steps is None
+
+
+@pytest.mark.parametrize(
+    ("option", "replacement"),
+    [
+        ("caption", "voice_caption"),
+        ("cfg_scale_caption", "cfg_scale_voice"),
+        ("max_caption_len", "max_voice_len"),
+        ("cfg_scale", "cfg_scale_"),
+    ],
+)
+@pytest.mark.parametrize("nested", [True, False])
+def test_v5_rejects_options_removed_in_v5(monkeypatch, option, replacement, nested):
+    value = "明るい声" if option == "caption" else 3
+    body = {"irodori": {option: value}} if nested else {option: value}
+
+    response, runtime = _speech(monkeypatch, {"voice": "none", **body})
+
+    assert response.status_code == 400
+    message = response.json()["error"]["message"]
+    assert option in message and replacement in message
+    assert "Irodori-TTS v5" in message
+    assert runtime.requests == []
+
+
+def test_v5_removed_option_is_rejected_even_when_the_other_spelling_is_null(monkeypatch):
+    response, runtime = _speech(
+        monkeypatch, {"voice": "none", "caption": "明るい声", "irodori": {"caption": None}}
+    )
+
+    assert response.status_code == 400
+    assert runtime.requests == []
+
+
+def test_v5_treats_null_removed_options_as_not_sent(monkeypatch):
+    response, runtime = _speech(
+        monkeypatch, {"voice": "none", "cfg_scale": None, "irodori": {"caption": None}}
+    )
+
+    assert response.status_code == 200
+    assert len(runtime.requests) == 1
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_v5_rejects_the_joint_guidance_mode(monkeypatch, nested):
+    body = {"cfg_guidance_mode": "joint"}
+
+    response, runtime = _speech(
+        monkeypatch, {"voice": "none", **({"irodori": body} if nested else body)}
+    )
+
+    assert response.status_code == 400
+    assert "joint" in response.json()["error"]["message"]
+    assert runtime.requests == []
+
+
+def test_v5_voice_caption_replaces_the_default_voice(tmp_path, monkeypatch):
+    (tmp_path / "speaker.wav").write_bytes(b"fake")
+    monkeypatch.setattr(main.settings, "default_voice", "speaker")
+    monkeypatch.setattr(main, "voice_registry", VoiceRegistry(main.settings))
+    caption = {"irodori": {"voice_caption": "若い女性の明るい声。"}}
+
+    response, runtime = _speech(monkeypatch, caption)
+    assert response.status_code == 200
+    assert runtime.requests[0].uses_speaker is False
+    assert runtime.requests[0].voice_caption == "若い女性の明るい声。"
+
+    # Without a caption the default voice applies.
+    response, runtime = _speech(monkeypatch, {})
+    assert runtime.requests[0].ref_wav == str(tmp_path / "speaker.wav")
+
+
+def test_v5_voice_caption_is_dropped_for_a_voice_with_a_reference(tmp_path, monkeypatch, caplog):
+    (tmp_path / "speaker.wav").write_bytes(b"fake")
+    monkeypatch.setattr(main, "voice_registry", VoiceRegistry(main.settings))
+
+    with caplog.at_level(logging.WARNING, logger="irodori_openai_tts.app"):
+        response, runtime = _speech(
+            monkeypatch,
+            {
+                "voice": "speaker",
+                "irodori": {"voice_caption": "若い女性の明るい声。", "style_caption": "明るく話す。"},
+            },
+        )
+
+    # 参照音声と声質の説明は同時に使えないため、声質の説明だけを外して読み上げを続ける。
+    assert response.status_code == 200
+    request = runtime.requests[0]
+    assert request.ref_wav == str(tmp_path / "speaker.wav")
+    assert request.voice_caption is None
+    assert request.style_caption == "明るく話す。"
+    assert "voice_caption dropped" in caplog.text
+
+
+def test_v5_voice_caption_is_dropped_for_a_model_without_voice_captions(
+    tmp_path, monkeypatch, caplog
+):
+    (tmp_path / "speaker.wav").write_bytes(b"fake")
+    monkeypatch.setattr(main.settings, "default_voice", "speaker")
+    monkeypatch.setattr(main, "voice_registry", VoiceRegistry(main.settings))
+    caption = {"irodori": {"voice_caption": "若い女性の明るい声。"}}
+
+    with caplog.at_level(logging.WARNING, logger="irodori_openai_tts.app"):
+        response, runtime = _speech(monkeypatch, {"voice": "none", **caption}, V5_SMALL_MF)
+
+    assert response.status_code == 200
+    assert runtime.requests[0].voice_caption is None
+    assert "voice_caption dropped" in caplog.text
+
+    # 声質の説明を使えないモデルでは、声質の説明が既定の声の代わりにならない。
+    response, runtime = _speech(monkeypatch, caption, V5_SMALL_MF)
+    assert response.status_code == 200
+    assert runtime.requests[0].voice_caption is None
+    assert runtime.requests[0].ref_wav == str(tmp_path / "speaker.wav")
+
+
+def test_v5_max_seconds_null_selects_the_checkpoint_limit_over_the_server_default(monkeypatch):
+    monkeypatch.setattr(main.settings, "default_max_seconds", 10.0)
+
+    response, runtime = _speech(monkeypatch, {"voice": "none"})
+    assert runtime.requests[0].max_seconds == 10.0
+
+    response, runtime = _speech(monkeypatch, {"voice": "none", "irodori": {"max_seconds": None}})
+    assert response.status_code == 200
+    assert runtime.requests[0].max_seconds is None
+
+
+@pytest.mark.parametrize("checkpoint", [V4_SMALL, V5_SMALL])
+def test_voice_alias_with_no_ref_and_a_reference_is_rejected(tmp_path, monkeypatch, checkpoint):
+    (tmp_path / "speaker.wav").write_bytes(b"fake")
+    (tmp_path / "voices.json").write_text(
+        json.dumps({"mixed": {"no_ref": True, "ref_wav": "speaker.wav"}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(main, "voice_registry", VoiceRegistry(main.settings))
+
+    response, runtime = _speech(monkeypatch, {"voice": "mixed"}, checkpoint)
+
+    assert response.status_code == 400
+    assert "no_ref" in response.json()["error"]["message"]
+    assert runtime.requests == []
+
+
+def test_chunking_keeps_free_form_tags_whole_and_rebalances_scoped_tags():
+    def split(text, min_chars=1):
+        return main._split_text_for_speech(text, min_chars=min_chars)
+
+    # No split at the comma inside a free-form tag.
+    assert split("[calm, matter-of-fact]手続きは以上です。[pause]次です。") == [
+        "[calm, matter-of-fact]手続きは以上です。",
+        "[pause]次です。",
+    ]
+    # A scope that is open at a split is closed there and reopened in the next chunk.
+    assert split("はい。<whisper>ここだけ。秘密だよ。</whisper>またね。") == [
+        "はい。",
+        "<whisper>ここだけ。</whisper>",
+        "<whisper>秘密だよ。</whisper>",
+        "またね。",
+    ]
+    assert split("<soft><emphasis>あ。い。</emphasis>う。</soft>え。") == [
+        "<soft><emphasis>あ。</emphasis></soft>",
+        "<soft><emphasis>い。</emphasis></soft>",
+        "<soft>う。</soft>",
+        "え。",
+    ]
+    # An opening tag without its closing tag applies to the rest of the text.
+    assert split("<whisper>一つ。二つ。") == [
+        "<whisper>一つ。</whisper>",
+        "<whisper>二つ。</whisper>",
+    ]
+    # A stray bracket is ordinary text.
+    assert split("一つ[。二つ。") == ["一つ[。", "二つ。"]
+    # Tags without text after them stay with the text before them.
+    assert split("一つ。二つ。[soft breathy giggle]") == ["一つ。", "二つ。[soft breathy giggle]"]
+    # A long scoped passage is still split into chunks.
+    long_text = "<whisper>" + "これは長い文章の一文です。" * 100 + "</whisper>"
+    chunks = split(long_text, min_chars=80)
+    assert len(chunks) == 15
+    assert all(c.startswith("<whisper>") and c.endswith("</whisper>") for c in chunks)
+    assert "".join(c.removeprefix("<whisper>").removesuffix("</whisper>") for c in chunks) == (
+        "これは長い文章の一文です。" * 100
+    )
+
+
+def test_chunking_does_not_count_tags_as_length():
+    # Six spoken characters per sentence: the tags must not make the first chunk long enough.
+    text = "[soft breathy giggle]こんにちは。<emphasis>元気</emphasis>ですか。"
+
+    assert main._split_text_for_speech(text, min_chars=7) == [text]
+    assert len(main._split_text_for_speech(text, min_chars=6)) == 2
+
+
+@pytest.mark.parametrize(
+    ("option", "guidance"),
+    [
+        ("voice_caption", "Use caption."),
+        ("style_caption", "Use caption."),
+        ("cfg_scale_voice", "Use cfg_scale_caption."),
+        ("cfg_scale_style", "Use cfg_scale_caption."),
+        ("cfg_scale_tag", "Remove it."),
+        ("cfg_min_t_voice", "Use cfg_min_t."),
+        ("cfg_min_t_style", "Use cfg_min_t."),
+        ("cfg_min_t_tag", "Remove it."),
+        ("max_voice_len", "Use max_caption_len."),
+        ("max_style_len", "Use max_caption_len."),
+        ("speaker_uncond_mode", "Remove it."),
+    ],
+)
+@pytest.mark.parametrize("nested", [True, False])
+def test_v4_rejects_options_of_v5(monkeypatch, option, guidance, nested):
+    if option.endswith("_caption"):
+        value = "明るい声"
+    elif option == "speaker_uncond_mode":
+        value = "noise"
+    else:
+        value = 1
+    body = {"irodori": {option: value}} if nested else {option: value}
+
+    response, runtime = _speech(monkeypatch, {"voice": "none", **body}, V4_SMALL)
+
+    assert response.status_code == 400
+    message = response.json()["error"]["message"]
+    assert message == f"{option} is not supported by Irodori-TTS v4. {guidance}"
+    assert runtime.requests == []
+
+
+def test_v4_treats_null_v5_options_as_not_sent(monkeypatch):
+    response, runtime = _speech(
+        monkeypatch,
+        {"voice": "none", "style_caption": None, "irodori": {"voice_caption": None}},
+        V4_SMALL,
+    )
+
+    assert response.status_code == 200
+    assert len(runtime.requests) == 1
+
+
+def test_v4_request_keeps_the_v4_options_and_defaults(monkeypatch):
+    response, runtime = _speech(
+        monkeypatch,
+        {
+            "voice": "none",
+            "irodori": {
+                "caption": "落ち着いた声。",
+                "cfg_scale_caption": 2.5,
+                "cfg_guidance_mode": "joint",
+                "cfg_scale": 2.0,
+                "max_caption_len": 64,
+            },
+        },
+        V4_SMALL,
+    )
+
+    assert response.status_code == 200
+    request = runtime.requests[0]
+    assert isinstance(request, main.SamplingRequestV4)
+    assert request.no_ref is True
+    assert request.caption == "落ち着いた声。"
+    assert (request.cfg_scale_caption, request.cfg_scale, request.max_caption_len) == (2.5, 2.0, 64)
+    assert request.cfg_guidance_mode == "joint"
+    # 設定にも要求にも指定が無いとき、v4 は今までどおりの値を使う。
+    assert request.num_steps == 40
+    assert request.max_seconds == 30.0
+
+
+def test_v4_defaults_follow_the_settings_when_set(monkeypatch):
+    monkeypatch.setattr(main.settings, "default_num_steps", 20)
+    monkeypatch.setattr(main.settings, "default_max_seconds", 12.0)
+
+    response, runtime = _speech(monkeypatch, {"voice": "none"}, V4_SMALL)
+
+    assert response.status_code == 200
+    assert runtime.requests[0].num_steps == 20
+    assert runtime.requests[0].max_seconds == 12.0
+
+
+@pytest.mark.parametrize(("checkpoint", "expected_chunks"), [(V4_SMALL, 3), (V5_SMALL, 2)])
+def test_default_chunk_min_chars_follows_the_generation(monkeypatch, checkpoint, expected_chunks):
+    # 1文が句点込みで11文字。v4 は80文字、v5 は150文字を超えた文の終わりで分ける。
+    text = "これは十文字の文です。" * 20
+
+    response, runtime = _speech(monkeypatch, {"voice": "none", "input": text}, checkpoint)
+
+    assert response.status_code == 200
+    assert len(runtime.texts) == expected_chunks
+    assert "".join(runtime.texts) == text
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "generation", "voice_caption_supported", "meanflow", "chunk_min_chars"),
+    [
+        (V5_SMALL, "v5", True, False, 150),
+        (V5_SMALL_MF, "v5", False, True, 150),
+        (V4_SMALL, "v4", True, False, 80),
+    ],
+)
+def test_generation_is_reported_by_health_and_runtime_endpoints(
+    monkeypatch, checkpoint, generation, voice_caption_supported, meanflow, chunk_min_chars
+):
+    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(selected_checkpoint=checkpoint))
+    monkeypatch.setattr(main, "model_downloader", FakeDownloader())
+    _stub_model_store(monkeypatch, set())
+    client = TestClient(main.app)
+    expected = {
+        "generation": generation,
+        "voice_caption_supported": voice_caption_supported,
+        "meanflow": meanflow,
+    }
+
+    health = client.get("/health").json()
+    assert health["voice_api_capabilities"]["model_generation"] is True
+    assert {key: health["model"][key] for key in expected} == expected
+    assert health["defaults"]["chunk_min_chars"] == chunk_min_chars
+
+    models = client.get("/v1/runtime/models").json()
+    assert {key: models["runtime"][key] for key in expected} == expected
+    by_checkpoint = {item["checkpoint"]: item for item in models["data"]}
+    assert [item["checkpoint"] for item in models["data"]] == [
+        entry.checkpoint for entry in main.CATALOG
+    ]
+    for entry in main.CATALOG:
+        item = by_checkpoint[entry.checkpoint]
+        assert item["generation"] == entry.generation
+        assert item["voice_caption_supported"] is entry.voice_caption_supported
+        assert item["meanflow"] is entry.meanflow
+    assert {key: by_checkpoint[checkpoint][key] for key in expected} == expected
+
+    unloaded = client.post("/v1/runtime/unload").json()
+    assert {key: unloaded[key] for key in expected} == expected
+
+
+def test_catalog_lists_the_six_models_in_order():
+    assert [(entry.checkpoint, entry.generation, entry.approx_size_gb) for entry in main.CATALOG] == [
+        ("Aratako/Irodori-TTS-v5-Small", "v5", 4.77),
+        ("Aratako/Irodori-TTS-v5-Small-MF", "v5", 4.78),
+        ("Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only", "v5", 1.43),
+        ("Aratako/Irodori-TTS-v4-Small", "v4", 3.1),
+        ("Aratako/Irodori-TTS-v4.1-Small", "v4", 3.1),
+        ("Aratako/Irodori-TTS-v4-Large", "v4", 13.2),
+    ]
+    assert [entry.checkpoint for entry in main.CATALOG if entry.meanflow] == [V5_SMALL_MF]
+    assert [entry.checkpoint for entry in main.CATALOG if not entry.voice_caption_supported] == [
+        V5_SMALL_MF
+    ]
+
+
+def test_runtime_models_reports_the_generation_of_a_custom_checkpoint(monkeypatch):
+    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(selected_checkpoint="owner/repo"))
+    monkeypatch.setattr(main, "model_downloader", FakeDownloader())
+    _stub_model_store(monkeypatch, set())
+
+    first = TestClient(main.app).get("/v1/runtime/models").json()["data"][0]
+
+    assert first["custom"] is True
+    assert (first["generation"], first["voice_caption_supported"], first["meanflow"]) == (
+        "v4",
+        True,
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "loaded_generation"), [(V5_SMALL, "v4"), (V4_SMALL, "v5")]
+)
+def test_speech_returns_400_when_the_model_changed_after_the_request_was_built(
+    monkeypatch, checkpoint, loaded_generation
+):
+    response, runtime = _speech(
+        monkeypatch, {"voice": "none"}, checkpoint, loaded_generation=loaded_generation
+    )
+
+    assert response.status_code == 400
+    assert "selected model changed" in response.json()["error"]["message"]
+    assert runtime.requests == []
+
+
+def test_speech_stream_reports_a_model_change_as_an_error_event(monkeypatch):
+    response, runtime = _speech(
+        monkeypatch, {"voice": "none", "stream_format": "sse"}, V5_SMALL, loaded_generation="v4"
+    )
+
+    assert response.status_code == 200
+    events = sse_events(response.text)
+    assert [event for event, _data in events] == ["error"]
+    assert "selected model changed" in events[0][1]["error"]["message"]
+    assert events[0][1]["error"]["type"] == "invalid_request_error"
+    assert runtime.requests == []
+

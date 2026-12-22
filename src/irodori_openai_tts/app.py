@@ -12,6 +12,7 @@ import asyncio  # noqa: E402
 import base64  # noqa: E402
 import json  # noqa: E402
 import logging  # noqa: E402
+import re  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 from collections.abc import AsyncIterator, Mapping  # noqa: E402
@@ -39,7 +40,9 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse, Response, StreamingResponse  # noqa: E402
 from pydantic import BaseModel, ConfigDict, Field  # noqa: E402
 
-from irodori_tts.inference_runtime import SamplingRequest, SamplingResult  # noqa: E402
+from irodori_tts.inference_runtime import SamplingRequest as SamplingRequestV5  # noqa: E402
+from irodori_tts.text_normalization import SCOPED_ANNOTATION_TAGS  # noqa: E402
+from irodori_tts_v4.inference_runtime import SamplingRequest as SamplingRequestV4  # noqa: E402
 
 from . import model_store, runtime_api  # noqa: E402
 from .audio import (  # noqa: E402
@@ -48,12 +51,47 @@ from .audio import (  # noqa: E402
     encode_audio,
     normalize_response_format,
 )
-from .model_catalog import CATALOG, catalog_entry  # noqa: E402
-from .runtime import RuntimeInUseError, RuntimeLoadTimeoutError, RuntimeManager  # noqa: E402
+from .model_catalog import CATALOG, GENERATION_V5, catalog_entry  # noqa: E402
+from .runtime import (  # noqa: E402
+    RuntimeGenerationChangedError,
+    RuntimeInUseError,
+    RuntimeLoadTimeoutError,
+    RuntimeManager,
+)
 from .voices import VOICE_EXTENSIONS, VoiceRegistry, VoiceSpec, managed_file_kind  # noqa: E402
 
 logger = logging.getLogger(__name__)
 CHUNK_BOUNDARIES = frozenset("。、，,．.!！?？\n\r")
+# An opening or closing scoped tag of Irodori-TTS v5, such as <whisper> or </whisper>.
+SCOPED_TAG_PATTERN = re.compile("<(/?)(" + "|".join(SCOPED_ANNOTATION_TAGS) + ")>")
+# A free-form tag such as [soft breathy giggle].
+FREE_FORM_TAG_PATTERN = re.compile(r"\[[^\[\]]*\]")
+EMPTY_SCOPE_PATTERN = re.compile("<(" + "|".join(SCOPED_ANNOTATION_TAGS) + r")>\s*</\1>")
+# Options of earlier versions and what replaces them. A request that still sends one to a
+# v5 model is rejected rather than silently ignored.
+REMOVED_OPTIONS = {
+    "caption": "voice_caption (who speaks) and style_caption (how it is spoken)",
+    "cfg_scale_caption": "cfg_scale_voice and cfg_scale_style",
+    "max_caption_len": "max_voice_len and max_style_len",
+    "cfg_scale": "the per-condition cfg_scale_* options",
+}
+# フォーク追加分: v5 にしか無い項目と、v4 のモデルへ送られたときの案内。
+V4_UNSUPPORTED_OPTIONS = {
+    "voice_caption": "Use caption.",
+    "style_caption": "Use caption.",
+    "cfg_scale_voice": "Use cfg_scale_caption.",
+    "cfg_scale_style": "Use cfg_scale_caption.",
+    "cfg_scale_tag": "Remove it.",
+    "cfg_min_t_voice": "Use cfg_min_t.",
+    "cfg_min_t_style": "Use cfg_min_t.",
+    "cfg_min_t_tag": "Remove it.",
+    "max_voice_len": "Use max_caption_len.",
+    "max_style_len": "Use max_caption_len.",
+    "speaker_uncond_mode": "Remove it.",
+}
+# v4 のモデルで、設定にも要求にも指定が無いときの値（v5 はモデルの既定に任せる）。
+V4_DEFAULT_NUM_STEPS = 40
+V4_DEFAULT_MAX_SECONDS = 30.0
 _synthesis_semaphore: asyncio.Semaphore | None = None
 _synthesis_semaphore_limit: int | None = None
 _empty_cache_lock = threading.Lock()
@@ -61,9 +99,13 @@ _synthesis_since_empty_cache = 0
 
 
 class IrodoriOptions(BaseModel):
+    # v4 と v5 の項目を両方持つ。選んでいるモデルの世代に無い項目が送られたら、
+    # 受け付けの初めに断る（_validate_speech_payload）。
     model_config = ConfigDict(extra="allow")
 
     caption: str | None = None
+    voice_caption: str | None = None
+    style_caption: str | None = None
     ref_wav: str | None = None
     ref_wavs: list[str] | None = None
     ref_latent: str | None = None
@@ -85,10 +127,16 @@ class IrodoriOptions(BaseModel):
     cfg_scale_text: float | None = None
     cfg_scale_caption: float | None = None
     cfg_scale_speaker: float | None = None
+    cfg_scale_voice: float | None = None
+    cfg_scale_style: float | None = None
+    cfg_scale_tag: float | None = None
     cfg_guidance_mode: Literal["independent", "joint", "alternating"] | None = None
     cfg_scale: float | None = None
     cfg_min_t: float | None = None
     cfg_max_t: float | None = None
+    cfg_min_t_voice: float | None = None
+    cfg_min_t_style: float | None = None
+    cfg_min_t_tag: float | None = None
     truncation_factor: float | None = None
     rescale_k: float | None = None
     rescale_sigma: float | None = None
@@ -96,6 +144,7 @@ class IrodoriOptions(BaseModel):
     speaker_kv_scale: float | None = None
     speaker_kv_min_t: float | None = None
     speaker_kv_max_layers: int | None = None
+    speaker_uncond_mode: Literal["mask", "noise"] | None = None
     seed: int | None = None
     trim_tail: bool | None = None
     tail_window_size: int | None = None
@@ -103,6 +152,8 @@ class IrodoriOptions(BaseModel):
     tail_mean_threshold: float | None = None
     max_text_len: int | None = None
     max_caption_len: int | None = None
+    max_voice_len: int | None = None
+    max_style_len: int | None = None
     lora_adapter: str | None = None
     chunking_enabled: bool | None = None
     chunk_min_chars: int | None = None
@@ -194,6 +245,7 @@ async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSON
 @app.get("/health")
 def health() -> dict[str, Any]:
     voices_dir = settings.voices_dir.expanduser()
+    generation = runtime_manager.selected_generation
     return {
         "status": "ok",
         # Fork marker: the voice file API also accepts latent (.pt/.pth) and
@@ -207,10 +259,15 @@ def health() -> dict[str, Any]:
             "unicode_voice_id": True,
             "runtime_api": True,
             "audio_to_latent": True,
+            # model.generation などで、選んでいるモデルの世代（v4 / v5）を返す。
+            "model_generation": True,
         },
         "model": {
             "id": settings.model_name,
             "hf_checkpoint": settings.hf_checkpoint,
+            "generation": generation,
+            "voice_caption_supported": runtime_manager.selected_voice_caption_supported,
+            "meanflow": runtime_manager.selected_meanflow,
             "runtime_profile": runtime_api.active_profile_id(),
             "model_device": settings.model_device,
             "codec_device": settings.codec_device,
@@ -236,7 +293,7 @@ def health() -> dict[str, Any]:
         "defaults": {
             "response_format": settings.default_response_format,
             "chunking_enabled": settings.default_chunking_enabled,
-            "chunk_min_chars": settings.default_chunk_min_chars,
+            "chunk_min_chars": _default_chunk_min_chars(generation),
             "first_sentence_chunk_min_chars": settings.default_first_sentence_chunk_min_chars,
         },
     }
@@ -513,6 +570,9 @@ def _runtime_state() -> dict[str, Any]:
         "loaded": runtime_manager.is_loaded,
         "loading": runtime_manager.is_loading,
         "checkpoint_path": runtime_manager.checkpoint_path,
+        "generation": runtime_manager.selected_generation,
+        "voice_caption_supported": runtime_manager.selected_voice_caption_supported,
+        "meanflow": runtime_manager.selected_meanflow,
     }
 
 
@@ -540,6 +600,9 @@ def _runtime_models_response() -> dict[str, Any]:
                 "downloaded": True,
                 "loaded": runtime_manager.is_loaded,
                 "custom": True,
+                "generation": runtime_manager.selected_generation,
+                "voice_caption_supported": runtime_manager.selected_voice_caption_supported,
+                "meanflow": runtime_manager.selected_meanflow,
             }
         )
     downloaded_count = 0
@@ -554,6 +617,9 @@ def _runtime_models_response() -> dict[str, Any]:
                 "downloaded": downloaded,
                 "loaded": selected == entry.checkpoint and runtime_manager.is_loaded,
                 "custom": False,
+                "generation": entry.generation,
+                "voice_caption_supported": entry.voice_caption_supported,
+                "meanflow": entry.meanflow,
             }
         )
     return {
@@ -674,7 +740,10 @@ def restart_runtime() -> dict[str, Any]:
 
 @app.post("/v1/audio/speech", dependencies=[Depends(require_auth)])
 async def create_speech(payload: SpeechRequest) -> Response:
-    _validate_speech_payload(payload)
+    # 要求はモデルの読み込みより先に組み立てるため、世代は選んでいるモデルから決める。
+    # 途中でモデルが切り替わっても食い違わないよう、ここで一度だけ読む。
+    generation = runtime_manager.selected_generation
+    _validate_speech_payload(payload, generation)
     stream_as_sse = _stream_format_is_sse(payload.stream_format)
 
     try:
@@ -685,18 +754,19 @@ async def create_speech(payload: SpeechRequest) -> Response:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     request_started_at = time.perf_counter()
-    voice = _resolve_voice(payload)
+    voice = _resolve_voice(payload, generation)
     logger.info(
-        "speech synthesis started: model=%s voice=%s format=%s chars=%d",
+        "speech synthesis started: model=%s generation=%s voice=%s format=%s chars=%d",
         payload.model,
+        generation,
         voice.voice_id,
         response_format,
         len(payload.input),
     )
     try:
-        sampling_request = _build_sampling_request(payload, voice)
+        sampling_request = _build_sampling_request(payload, voice, generation)
         _validate_sampling_request(sampling_request)
-        chunks = _speech_chunks(payload, sampling_request)
+        chunks = _speech_chunks(payload, sampling_request, generation)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except TypeError as exc:
@@ -708,12 +778,15 @@ async def create_speech(payload: SpeechRequest) -> Response:
             chunks,
             response_format,
             request_started_at,
+            generation,
         )
 
     try:
-        runtime = await _run_blocking(runtime_manager.get)
+        runtime = await _run_blocking(runtime_manager.get, generation)
     except RuntimeLoadTimeoutError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except RuntimeGenerationChangedError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     synthesis_semaphore = await _acquire_synthesis_slot()
     try:
         result = await _synthesize_chunks(runtime, sampling_request, chunks)
@@ -766,7 +839,7 @@ def _stream_format_is_sse(stream_format: str | None) -> bool:
     )
 
 
-def _validate_speech_payload(payload: SpeechRequest) -> None:
+def _validate_speech_payload(payload: SpeechRequest, generation: str) -> None:
     if payload.model != settings.model_name:
         raise HTTPException(
             status_code=400,
@@ -774,9 +847,49 @@ def _validate_speech_payload(payload: SpeechRequest) -> None:
         )
     if not payload.input.strip():
         raise HTTPException(status_code=400, detail="input must contain non-whitespace text.")
+    # 選んでいるモデルの世代に無い項目は、黙って無視せずに断る。null は送られていない扱い。
+    if generation == GENERATION_V5:
+        for name, replacement in REMOVED_OPTIONS.items():
+            if _sent_option(payload, name) is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{name} is not supported by Irodori-TTS v5. Use {replacement}.",
+                )
+        if _sent_option(payload, "cfg_guidance_mode") == "joint":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "cfg_guidance_mode 'joint' is not supported by Irodori-TTS v5. "
+                    "Use independent or alternating."
+                ),
+            )
+    else:
+        for name, guidance in V4_UNSUPPORTED_OPTIONS.items():
+            if _sent_option(payload, name) is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{name} is not supported by Irodori-TTS v4. {guidance}",
+                )
 
 
-def _resolve_voice(payload: SpeechRequest) -> VoiceSpec:
+def _sent_option(payload: SpeechRequest, name: str) -> Any:
+    """irodori の中か一番上に送られた項目の値。どちらにも無ければ None。"""
+    return _coalesce(getattr(payload.irodori, name, None), _extra(payload, name))
+
+
+def _default_chunk_min_chars(generation: str) -> int:
+    if generation == GENERATION_V5:
+        return int(settings.default_chunk_min_chars)
+    return int(settings.default_chunk_min_chars_v4)
+
+
+def _voice_has_reference(voice: VoiceSpec) -> bool:
+    return any(
+        (voice.ref_wav, voice.ref_wavs, voice.ref_latent, voice.ref_latents, voice.ref_embed)
+    )
+
+
+def _resolve_voice(payload: SpeechRequest, generation: str) -> VoiceSpec:
     options = payload.irodori
     explicit_ref_wav = options.ref_wav
     explicit_ref_wavs = options.ref_wavs
@@ -797,14 +910,19 @@ def _resolve_voice(payload: SpeechRequest) -> VoiceSpec:
     if explicit_no_ref is None:
         explicit_no_ref = _extra(payload, "no_ref")
 
-    if (
+    has_explicit_reference = (
         explicit_ref_wav is not None
         or explicit_ref_wavs is not None
         or explicit_ref_latent is not None
         or explicit_ref_latents is not None
         or explicit_ref_embed is not None
-        or explicit_no_ref
-    ):
+    )
+    if explicit_no_ref and has_explicit_reference:
+        raise HTTPException(
+            status_code=400,
+            detail="no_ref cannot be combined with a reference input.",
+        )
+    if has_explicit_reference or explicit_no_ref:
         return VoiceSpec(
             voice_id="request",
             ref_wav=None if explicit_ref_wav is None else str(explicit_ref_wav),
@@ -814,10 +932,22 @@ def _resolve_voice(payload: SpeechRequest) -> VoiceSpec:
             ref_embed=None if explicit_ref_embed is None else str(explicit_ref_embed),
             no_ref=bool(explicit_no_ref),
         )
+    if generation == GENERATION_V5 and runtime_manager.selected_voice_caption_supported:
+        voice_caption = _sent_option(payload, "voice_caption")
+        if payload.voice is None and voice_caption is not None and str(voice_caption).strip():
+            # A voice caption is a speaker source of its own: without a requested voice it
+            # replaces the default voice instead of conflicting with it.
+            return VoiceSpec(voice_id="request", no_ref=True)
     try:
-        return voice_registry.resolve(payload.voice)
+        voice = voice_registry.resolve(payload.voice)
     except KeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if voice.no_ref and _voice_has_reference(voice):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Voice {voice.voice_id!r} combines no_ref with a reference input.",
+        )
+    return voice
 
 
 def _audio_duration_seconds(audio: Any, sample_rate: int) -> float:
@@ -832,7 +962,7 @@ async def _run_blocking(func: Any, *args: Any, **kwargs: Any) -> Any:
     return await loop.run_in_executor(None, partial(func, *args, **kwargs))
 
 
-def _synthesize_once(runtime: Any, request: SamplingRequest) -> SamplingResult:
+def _synthesize_once(runtime: Any, request: Any) -> Any:
     """Run one synthesis and hand the device allocator cache back periodically.
 
     InferenceRuntime only releases its accelerator cache in unload(), which never
@@ -897,7 +1027,7 @@ async def _acquire_synthesis_slot() -> asyncio.Semaphore:
         semaphore = _get_synthesis_semaphore()
         await asyncio.wait_for(semaphore.acquire(), timeout=timeout)
         return semaphore
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise HTTPException(
             status_code=503,
             detail=f"Synthesis queue is full. Retry after a moment. timeout={timeout:.1f}s",
@@ -908,7 +1038,7 @@ def _release_synthesis_slot(semaphore: asyncio.Semaphore) -> None:
     semaphore.release()
 
 
-def _speech_chunks(payload: SpeechRequest, sampling_request: SamplingRequest) -> list[str]:
+def _speech_chunks(payload: SpeechRequest, sampling_request: Any, generation: str) -> list[str]:
     enabled = bool(
         _coalesce(
             payload.irodori.chunking_enabled,
@@ -928,7 +1058,7 @@ def _speech_chunks(payload: SpeechRequest, sampling_request: SamplingRequest) ->
         _coalesce(
             payload.irodori.chunk_min_chars,
             _extra(payload, "chunk_min_chars"),
-            settings.default_chunk_min_chars,
+            _default_chunk_min_chars(generation),
         ),
         "chunk_min_chars",
     )
@@ -970,16 +1100,63 @@ def _split_text_for_speech(
     min_chars: int,
     first_sentence_min_chars: int | None = None,
 ) -> list[str]:
+    """Split ``text`` at punctuation into chunks of at least ``min_chars`` characters.
+
+    Tags do not count as characters. A free-form ``[...]`` tag is never split (its
+    description may contain commas). A scoped tag that is open where the text is split is
+    closed at the end of the chunk and opened again at the start of the next one, so each
+    chunk is well formed on its own.
+    """
+    # Characters of the tags themselves, which are not spoken.
+    is_tag = [False] * len(text)
+    in_free_form_tag = [False] * len(text)
+    for match in FREE_FORM_TAG_PATTERN.finditer(text):
+        for position in range(match.start(), match.end()):
+            is_tag[position] = in_free_form_tag[position] = True
+    # Scoped tag starting at a position: (is closing, name).
+    scoped_tags: dict[int, tuple[bool, str]] = {}
+    for match in SCOPED_TAG_PATTERN.finditer(text):
+        if in_free_form_tag[match.start()]:
+            continue
+        scoped_tags[match.start()] = (bool(match.group(1)), match.group(2))
+        for position in range(match.start(), match.end()):
+            is_tag[position] = True
+
     chunks: list[str] = []
     current: list[str] = []
     current_chars = 0
     use_first_sentence_min = first_sentence_min_chars is not None
+    # Scoped tags that are open at the current position, outermost first.
+    open_scopes: list[str] = []
 
-    for char in text:
+    def close_chunk() -> None:
+        nonlocal current, current_chars
+        chunk = "".join(current).strip()
+        chunk += "".join(f"</{name}>" for name in reversed(open_scopes))
+        # A scope that was closed right after a split leaves an empty pair behind.
+        while (stripped := EMPTY_SCOPE_PATTERN.sub("", chunk)) != chunk:
+            chunk = stripped
+        if chunk and current_chars == 0 and chunks:
+            # Tags without any text after them (such as a final non-verbal sound) belong
+            # to the text before them.
+            chunks[-1] += chunk
+        elif chunk:
+            chunks.append(chunk)
+        current = [f"<{name}>" for name in open_scopes]
+        current_chars = 0
+
+    for index, char in enumerate(text):
+        if index in scoped_tags:
+            closing, name = scoped_tags[index]
+            if not closing:
+                open_scopes.append(name)
+            elif name in open_scopes:
+                # Closes the innermost scope of that name and any scope left open inside.
+                del open_scopes[len(open_scopes) - 1 - open_scopes[::-1].index(name) :]
         current.append(char)
-        if not char.isspace():
+        if not char.isspace() and not is_tag[index]:
             current_chars += 1
-        if char not in CHUNK_BOUNDARIES:
+        if char not in CHUNK_BOUNDARIES or is_tag[index]:
             continue
 
         current_min_chars = min_chars
@@ -988,23 +1165,17 @@ def _split_text_for_speech(
             current_min_chars = first_sentence_min_chars
 
         if current_chars >= current_min_chars:
-            chunk = "".join(current).strip()
-            if chunk:
-                chunks.append(chunk)
-            current = []
-            current_chars = 0
+            close_chunk()
 
-    tail = "".join(current).strip()
-    if tail:
-        chunks.append(tail)
+    close_chunk()
     return chunks or [text]
 
 
 async def _synthesize_chunks(
     runtime: Any,
-    sampling_request: SamplingRequest,
+    sampling_request: Any,
     chunks: list[str],
-) -> SamplingResult:
+) -> Any:
     if len(chunks) == 1:
         return await _run_blocking(
             _synthesize_once,
@@ -1012,7 +1183,7 @@ async def _synthesize_chunks(
             sampling_request,
         )
 
-    results: list[SamplingResult] = []
+    results: list[Any] = []
     for index, chunk in enumerate(chunks, start=1):
         logger.info("speech chunk %d/%d started: chars=%d", index, len(chunks), len(chunk))
         chunk_request = replace(sampling_request, text=chunk)
@@ -1040,7 +1211,8 @@ async def _synthesize_chunks(
         for index, result in enumerate(results, start=1)
         for name, seconds in result.stage_timings
     ]
-    return SamplingResult(
+    # 結果の型は世代ごとに別（項目は同じ）。受け取った結果と同じ型で返す。
+    return type(results[0])(
         audio=audio,
         audios=[audio],
         sample_rate=sample_rate,
@@ -1052,15 +1224,16 @@ async def _synthesize_chunks(
 
 
 def _stream_speech_response(
-    sampling_request: SamplingRequest,
+    sampling_request: Any,
     chunks: list[str],
     response_format: str,
     request_started_at: float,
+    generation: str | None = None,
 ) -> StreamingResponse:
     async def events() -> AsyncIterator[str]:
         completed = 0
         try:
-            runtime = await _run_blocking(runtime_manager.get)
+            runtime = await _run_blocking(runtime_manager.get, generation)
             for index, chunk in enumerate(chunks):
                 logger.info(
                     "speech stream chunk %d/%d started: chars=%d",
@@ -1190,7 +1363,13 @@ def _audio_as_channels_first(audio: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> SamplingRequest:
+def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec, generation: str) -> Any:
+    if generation == GENERATION_V5:
+        return _build_sampling_request_v5(payload, voice)
+    return _build_sampling_request_v4(payload, voice)
+
+
+def _build_sampling_request_v4(payload: SpeechRequest, voice: VoiceSpec) -> SamplingRequestV4:
     opts = payload.irodori
 
     duration_scale = _as_float(
@@ -1208,7 +1387,7 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
     if seconds is not None and payload.speed != 1.0:
         seconds = _as_float(seconds, "seconds") / float(payload.speed)
 
-    return SamplingRequest(
+    return SamplingRequestV4(
         text=payload.input,
         caption=_as_optional_str(
             _coalesce(opts.caption, _extra(payload, "caption"), None),
@@ -1258,7 +1437,10 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
         ),
         max_seconds=_as_float(
             _coalesce(
-                opts.max_seconds, _extra(payload, "max_seconds"), settings.default_max_seconds
+                opts.max_seconds,
+                _extra(payload, "max_seconds"),
+                settings.default_max_seconds,
+                V4_DEFAULT_MAX_SECONDS,
             ),
             "max_seconds",
         ),
@@ -1279,7 +1461,12 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
             "max_caption_len",
         ),
         num_steps=_as_int(
-            _coalesce(opts.num_steps, _extra(payload, "num_steps"), settings.default_num_steps),
+            _coalesce(
+                opts.num_steps,
+                _extra(payload, "num_steps"),
+                settings.default_num_steps,
+                V4_DEFAULT_NUM_STEPS,
+            ),
             "num_steps",
         ),
         cfg_scale_text=_as_float(
@@ -1406,10 +1593,271 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
     )
 
 
-def _validate_sampling_request(request: SamplingRequest) -> None:
+def _build_sampling_request_v5(payload: SpeechRequest, voice: VoiceSpec) -> SamplingRequestV5:
+    opts = payload.irodori
+
+    duration_scale = _as_float(
+        _coalesce(
+            opts.duration_scale,
+            _extra(payload, "duration_scale"),
+            settings.default_duration_scale,
+        ),
+        "duration_scale",
+    )
+    if payload.speed != 1.0:
+        duration_scale = duration_scale / float(payload.speed)
+
+    seconds = _coalesce(opts.seconds, _extra(payload, "seconds"), None)
+    if seconds is not None and payload.speed != 1.0:
+        seconds = _as_float(seconds, "seconds") / float(payload.speed)
+
+    voice_caption = _as_optional_str(
+        _coalesce(opts.voice_caption, _extra(payload, "voice_caption"), None),
+        "voice_caption",
+    )
+    # フォーク追加分: 声質の説明を使えない組み合わせでは、読み上げを失敗させずに
+    # 声質の説明だけを外して続ける。
+    if voice_caption is not None:
+        if not runtime_manager.selected_voice_caption_supported:
+            logger.warning(
+                "voice_caption dropped: the selected model does not support voice captions"
+            )
+            voice_caption = None
+        elif _voice_has_reference(voice):
+            logger.warning(
+                "voice_caption dropped: voice %r has a reference, which cannot be combined "
+                "with a voice caption",
+                voice.voice_id,
+            )
+            voice_caption = None
+
+    return SamplingRequestV5(
+        text=payload.input,
+        voice_caption=voice_caption,
+        style_caption=_as_optional_str(
+            _coalesce(opts.style_caption, _extra(payload, "style_caption"), None),
+            "style_caption",
+        ),
+        ref_wav=voice.ref_wav,
+        ref_wavs=None if voice.ref_wavs is None else list(voice.ref_wavs),
+        ref_latent=voice.ref_latent,
+        ref_latents=None if voice.ref_latents is None else list(voice.ref_latents),
+        ref_embed=voice.ref_embed,
+        ref_normalize_db=_as_optional_float(
+            _explicit_option(
+                payload,
+                "ref_normalize_db",
+                settings.default_ref_normalize_db,
+            ),
+            "ref_normalize_db",
+        ),
+        ref_ensure_max=bool(
+            _coalesce(
+                opts.ref_ensure_max,
+                _extra(payload, "ref_ensure_max"),
+                settings.default_ref_ensure_max,
+            )
+        ),
+        num_candidates=_as_int(
+            _coalesce(
+                opts.num_candidates,
+                _extra(payload, "num_candidates"),
+                settings.default_num_candidates,
+            ),
+            "num_candidates",
+        ),
+        decode_mode=str(
+            _coalesce(
+                opts.decode_mode, _extra(payload, "decode_mode"), settings.default_decode_mode
+            )
+        ),
+        seconds=_as_optional_float(seconds, "seconds"),
+        duration_scale=duration_scale,
+        min_seconds=_as_float(
+            _coalesce(
+                opts.min_seconds, _extra(payload, "min_seconds"), settings.default_min_seconds
+            ),
+            "min_seconds",
+        ),
+        max_seconds=_as_optional_float(
+            _explicit_option(payload, "max_seconds", settings.default_max_seconds),
+            "max_seconds",
+        ),
+        max_ref_seconds=_as_optional_float(
+            _explicit_option(
+                payload,
+                "max_ref_seconds",
+                settings.default_max_ref_seconds,
+            ),
+            "max_ref_seconds",
+        ),
+        max_text_len=_as_optional_int(
+            _coalesce(opts.max_text_len, _extra(payload, "max_text_len"), None),
+            "max_text_len",
+        ),
+        max_voice_len=_as_optional_int(
+            _coalesce(opts.max_voice_len, _extra(payload, "max_voice_len"), None),
+            "max_voice_len",
+        ),
+        max_style_len=_as_optional_int(
+            _coalesce(opts.max_style_len, _extra(payload, "max_style_len"), None),
+            "max_style_len",
+        ),
+        num_steps=_as_optional_int(
+            _coalesce(opts.num_steps, _extra(payload, "num_steps"), settings.default_num_steps),
+            "num_steps",
+        ),
+        cfg_scale_text=_as_float(
+            _coalesce(
+                opts.cfg_scale_text,
+                _extra(payload, "cfg_scale_text"),
+                settings.default_cfg_scale_text,
+            ),
+            "cfg_scale_text",
+        ),
+        cfg_scale_speaker=_as_float(
+            _coalesce(
+                opts.cfg_scale_speaker,
+                _extra(payload, "cfg_scale_speaker"),
+                settings.default_cfg_scale_speaker,
+            ),
+            "cfg_scale_speaker",
+        ),
+        cfg_scale_voice=_as_float(
+            _coalesce(
+                opts.cfg_scale_voice,
+                _extra(payload, "cfg_scale_voice"),
+                settings.default_cfg_scale_voice,
+            ),
+            "cfg_scale_voice",
+        ),
+        cfg_scale_style=_as_float(
+            _coalesce(
+                opts.cfg_scale_style,
+                _extra(payload, "cfg_scale_style"),
+                settings.default_cfg_scale_style,
+            ),
+            "cfg_scale_style",
+        ),
+        cfg_scale_tag=_as_float(
+            _coalesce(
+                opts.cfg_scale_tag,
+                _extra(payload, "cfg_scale_tag"),
+                settings.default_cfg_scale_tag,
+            ),
+            "cfg_scale_tag",
+        ),
+        cfg_guidance_mode=str(
+            _coalesce(
+                opts.cfg_guidance_mode,
+                _extra(payload, "cfg_guidance_mode"),
+                settings.default_cfg_guidance_mode,
+            )
+        ),
+        cfg_min_t=_as_float(
+            _coalesce(opts.cfg_min_t, _extra(payload, "cfg_min_t"), settings.default_cfg_min_t),
+            "cfg_min_t",
+        ),
+        cfg_max_t=_as_float(
+            _coalesce(opts.cfg_max_t, _extra(payload, "cfg_max_t"), settings.default_cfg_max_t),
+            "cfg_max_t",
+        ),
+        **{
+            name: _as_float(value, name)
+            for name in ("cfg_min_t_voice", "cfg_min_t_style", "cfg_min_t_tag")
+            if (value := _coalesce(getattr(opts, name), _extra(payload, name))) is not None
+        },
+        **(
+            {}
+            if (mode := _coalesce(opts.speaker_uncond_mode, _extra(payload, "speaker_uncond_mode")))
+            is None
+            else {"speaker_uncond_mode": str(mode)}
+        ),
+        truncation_factor=_as_optional_float(
+            _coalesce(opts.truncation_factor, _extra(payload, "truncation_factor"), None),
+            "truncation_factor",
+        ),
+        rescale_k=_as_optional_float(
+            _coalesce(opts.rescale_k, _extra(payload, "rescale_k"), None),
+            "rescale_k",
+        ),
+        rescale_sigma=_as_optional_float(
+            _coalesce(opts.rescale_sigma, _extra(payload, "rescale_sigma"), None),
+            "rescale_sigma",
+        ),
+        context_kv_cache=bool(
+            _coalesce(
+                opts.context_kv_cache,
+                _extra(payload, "context_kv_cache"),
+                settings.default_context_kv_cache,
+            )
+        ),
+        speaker_kv_scale=_as_optional_float(
+            _coalesce(opts.speaker_kv_scale, _extra(payload, "speaker_kv_scale"), None),
+            "speaker_kv_scale",
+        ),
+        speaker_kv_min_t=_as_optional_float(
+            _coalesce(opts.speaker_kv_min_t, _extra(payload, "speaker_kv_min_t"), None),
+            "speaker_kv_min_t",
+        ),
+        speaker_kv_max_layers=_as_optional_int(
+            _coalesce(
+                opts.speaker_kv_max_layers,
+                _extra(payload, "speaker_kv_max_layers"),
+                None,
+            ),
+            "speaker_kv_max_layers",
+        ),
+        seed=_as_optional_int(_coalesce(opts.seed, _extra(payload, "seed"), None), "seed"),
+        t_schedule_mode=str(
+            _coalesce(
+                opts.t_schedule_mode,
+                _extra(payload, "t_schedule_mode"),
+                settings.default_t_schedule_mode,
+            )
+        ),
+        sway_coeff=_as_float(
+            _coalesce(opts.sway_coeff, _extra(payload, "sway_coeff"), settings.default_sway_coeff),
+            "sway_coeff",
+        ),
+        trim_tail=bool(
+            _coalesce(opts.trim_tail, _extra(payload, "trim_tail"), settings.default_trim_tail)
+        ),
+        tail_window_size=_as_int(
+            _coalesce(
+                opts.tail_window_size,
+                _extra(payload, "tail_window_size"),
+                settings.default_tail_window_size,
+            ),
+            "tail_window_size",
+        ),
+        tail_std_threshold=_as_float(
+            _coalesce(
+                opts.tail_std_threshold,
+                _extra(payload, "tail_std_threshold"),
+                settings.default_tail_std_threshold,
+            ),
+            "tail_std_threshold",
+        ),
+        tail_mean_threshold=_as_float(
+            _coalesce(
+                opts.tail_mean_threshold,
+                _extra(payload, "tail_mean_threshold"),
+                settings.default_tail_mean_threshold,
+            ),
+            "tail_mean_threshold",
+        ),
+        lora_adapter=_as_optional_str(
+            _coalesce(opts.lora_adapter, _extra(payload, "lora_adapter"), None),
+            "lora_adapter",
+        ),
+    )
+
+
+def _validate_sampling_request(request: Any) -> None:
     if request.duration_scale <= 0:
         raise HTTPException(status_code=400, detail="duration_scale must be greater than 0.")
-    if request.max_seconds < request.min_seconds:
+    if request.max_seconds is not None and request.max_seconds < request.min_seconds:
         raise HTTPException(
             status_code=400, detail="max_seconds must be greater than or equal to min_seconds."
         )
@@ -1426,12 +1874,6 @@ def _validate_sampling_request(request: SamplingRequest) -> None:
         raise HTTPException(
             status_code=400,
             detail="Waveform and latent references cannot be combined.",
-        )
-    has_reference = has_wav or has_latent or request.ref_embed is not None
-    if request.no_ref and has_reference:
-        raise HTTPException(
-            status_code=400,
-            detail="no_ref cannot be combined with a reference input.",
         )
     if request.ref_embed is not None and (has_wav or has_latent):
         raise HTTPException(

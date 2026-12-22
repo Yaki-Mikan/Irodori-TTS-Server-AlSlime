@@ -4,11 +4,11 @@ version = "0.1.0"
 description = "OpenAI-compatible inference API server for Irodori-TTS"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",
     "huggingface-hub>=0.34.0",
-    "irodori-tts @ git+https://github.com/Aratako/Irodori-TTS.git@89f9d8fbd4d51ea019867ee1197725ede1df13c5",
+    "irodori-tts @ git+https://github.com/Aratako/Irodori-TTS.git@039f695e2b05b9fa907e082eaf636ab9039635da",
     "pydantic-settings>=2.6.0",
     "python-dotenv>=1.0.1",
     "python-multipart>=0.0.9",
@@ -96,7 +96,9 @@ where = ["src"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py312"
+# 取り込み元の書き方を保つため、別の名前で取り込んだ v4 のプログラムは検査・整形しない。
+extend-exclude = ["src/irodori_tts_v4"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "C4", "UP"]
@@ -106,7 +108,7 @@ ignore = ["E501", "B008", "C901"]
 "__init__.py" = ["F401"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["irodori_openai_tts", "irodori_tts"]
+known-first-party = ["irodori_openai_tts", "irodori_tts", "irodori_tts_v4"]
 
 [tool.ruff.format]
 quote-style = "double"

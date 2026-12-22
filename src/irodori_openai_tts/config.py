@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     api_key: str | None = None
 
     checkpoint: str | None = None
-    hf_checkpoint: str = "Aratako/Irodori-TTS-v4-Small"
+    hf_checkpoint: str = "Aratako/Irodori-TTS-v5-Small"
     codec_repo: str = "Aratako/Semantic-DACVAE-Japanese-32dim"
     model_name: str = "irodori-tts"
     # フォーク追加分: Hugging Face から取得したモデル（本体・トークナイザ・コーデック）の
@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     codec_precision: str = "fp32"
     codec_deterministic_encode: bool = True
     codec_deterministic_decode: bool = True
+    # v4 のモデルを読み込むときだけ使う（v5 のプログラムには無い設定）。
     compile_model: bool = False
     compile_dynamic: bool = False
     preload: bool = False
@@ -47,14 +48,20 @@ class Settings(BaseSettings):
     allow_no_ref_voice: bool = True
 
     default_response_format: str = "wav"
-    default_num_steps: int = 40
+    # 指定なしのとき、v4 は 40、v5 はモデルの既定（通常 40、速いモデルは 4）を使う。
+    default_num_steps: int | None = None
     default_t_schedule_mode: str = "linear"
     default_sway_coeff: float = -1.0
     default_duration_scale: float = 1.0
     default_min_seconds: float = 0.5
-    default_max_seconds: float = 30.0
+    # 指定なしのとき、v4 は 30 秒、v5 はモデルが一度に生成できる上限を使う。
+    default_max_seconds: float | None = None
     default_cfg_scale_text: float = 3.0
     default_cfg_scale_speaker: float = 5.0
+    # v5 の声質の説明・話し方の説明・タグの効き具合。
+    default_cfg_scale_voice: float = 3.0
+    default_cfg_scale_style: float = 5.0
+    default_cfg_scale_tag: float = 5.0
     default_cfg_guidance_mode: str = "independent"
     default_cfg_min_t: float = 0.5
     default_cfg_max_t: float = 1.0
@@ -69,7 +76,9 @@ class Settings(BaseSettings):
     default_num_candidates: int = 1
     default_decode_mode: str = "sequential"
     default_chunking_enabled: bool = True
-    default_chunk_min_chars: int = 80
+    # 文の分割の最小文字数。v5 と v4 で既定が違うため分けて持つ。
+    default_chunk_min_chars: int = 150
+    default_chunk_min_chars_v4: int = 80
     default_first_sentence_chunk_min_chars: int | None = None
 
     cors_origins: list[str] = Field(default_factory=list)

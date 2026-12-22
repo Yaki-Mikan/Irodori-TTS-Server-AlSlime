@@ -4,18 +4,51 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from irodori_tts.inference_runtime import (
-    InferenceRuntime,
-    RuntimeKey,
-    default_runtime_device,
-    download_hf_checkpoint,
-)
+from irodori_tts import checkpoint as v5_checkpoint
+from irodori_tts import inference_runtime as v5_runtime
+from irodori_tts_v4 import inference_runtime as v4_runtime
 
 from .config import Settings
+from .model_catalog import GENERATION_V4, GENERATION_V5, catalog_entry
 
 logger = logging.getLogger(__name__)
+
+# 世代ごとの読み込みプログラム。v5 は元の名前、v4 は別の名前で取り込んでいる。
+_RUNTIME_MODULES = {GENERATION_V4: v4_runtime, GENERATION_V5: v5_runtime}
+
+
+@dataclass(frozen=True)
+class ModelTraits:
+    """選んでいるモデルの性質。モデルを読み込まずに決める。"""
+
+    generation: str
+    voice_caption_supported: bool
+    meanflow: bool
+
+
+_V4_TRAITS = ModelTraits(GENERATION_V4, voice_caption_supported=True, meanflow=False)
+
+
+def local_checkpoint_traits(path: Path) -> ModelTraits:
+    """ローカルのチェックポイントの見出しから世代を決める。
+
+    v5 の形の見出しを持てば v5、それ以外と読み取れないファイルは v4 とする。
+    v5 の速いモデル（MeanFlow）が声質の説明を使えるかは見出しだけでは
+    確かめられないため、使えない側に倒す。
+    """
+    try:
+        _metadata, flat_config, _text_encoder = v5_checkpoint.read_export_header(path)
+        model_config, _inference = v5_checkpoint.split_export_config(flat_config)
+        if not v5_checkpoint.is_v5_model_config(model_config):
+            return _V4_TRAITS
+    except Exception:  # v5 の見出しとして読めないものは v4 として扱う。
+        return _V4_TRAITS
+    meanflow = str(model_config.get("flow_parameterization", "")).strip().lower() == "meanflow"
+    return ModelTraits(GENERATION_V5, voice_caption_supported=not meanflow, meanflow=meanflow)
 
 
 class RuntimeLoadTimeoutError(RuntimeError):
@@ -26,17 +59,42 @@ class RuntimeInUseError(RuntimeError):
     pass
 
 
+class RuntimeGenerationChangedError(ValueError):
+    """要求を組み立てた後、読み込みまでの間に別の世代のモデルへ切り替わった。"""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The selected model changed while the request was being prepared. Retry the request."
+        )
+
+
 class RuntimeManager:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._lock = threading.Lock()
-        self._runtime: InferenceRuntime | None = None
+        # 読み込んだランタイムとその世代。組で持ち、片方だけ新しい状態を読まないようにする。
+        self._loaded: tuple[Any, str] | None = None
         self._checkpoint_path: str | None = None
+        # ローカルのチェックポイントの判定結果（パスと更新時刻ごと）。
+        self._local_traits_cache: dict[tuple[str, int], ModelTraits] = {}
 
-    def get(self) -> InferenceRuntime:
-        if self._runtime is not None:
-            return self._runtime
+    def get(self, generation: str | None = None) -> Any:
+        """ランタイムを返す（未読み込みなら読み込む）。
 
+        generation を渡すと、読み込んだランタイムの世代と比べ、違えば
+        RuntimeGenerationChangedError を投げる。要求はモデルの読み込みより先に
+        世代ごとの形で組み立てるため、その後にモデルが切り替わった要求を
+        別の世代のランタイムへ渡さないための検査。
+        """
+        loaded = self._loaded
+        if loaded is None:
+            loaded = self._load()
+        runtime, loaded_generation = loaded
+        if generation is not None and generation != loaded_generation:
+            raise RuntimeGenerationChangedError()
+        return runtime
+
+    def _load(self) -> tuple[Any, str]:
         timeout = float(self.settings.model_load_timeout)
         acquired = self._lock.acquire(timeout=max(timeout, 0.0))
         if not acquired:
@@ -45,30 +103,40 @@ class RuntimeManager:
             )
 
         try:
-            if self._runtime is None:
-                logger.info("loading runtime")
+            if self._loaded is None:
+                generation = self.selected_generation
+                logger.info("loading runtime: generation=%s", generation)
                 t0 = time.perf_counter()
-                self._checkpoint_path = self._resolve_checkpoint_path()
+                self._checkpoint_path = self._resolve_checkpoint_path(generation)
                 logger.info("checkpoint resolved: %s", self._checkpoint_path)
-                self._runtime = InferenceRuntime.from_key(
-                    RuntimeKey(
-                        checkpoint=self._checkpoint_path,
-                        model_device=self._resolve_device(self.settings.model_device),
-                        codec_repo=str(self.settings.codec_repo),
-                        model_precision=str(self.settings.model_precision),
-                        codec_device=self._resolve_device(self.settings.codec_device),
-                        codec_precision=str(self.settings.codec_precision),
-                        codec_deterministic_encode=bool(self.settings.codec_deterministic_encode),
-                        codec_deterministic_decode=bool(self.settings.codec_deterministic_decode),
-                        compile_model=bool(self.settings.compile_model),
-                        compile_dynamic=bool(self.settings.compile_dynamic),
-                    )
+                module = _RUNTIME_MODULES[generation]
+                runtime = module.InferenceRuntime.from_key(
+                    self._runtime_key(generation, self._checkpoint_path)
                 )
+                self._loaded = (runtime, generation)
                 elapsed = time.perf_counter() - t0
                 logger.info("runtime loaded in %.2fs", elapsed)
-            return self._runtime
+            return self._loaded
         finally:
             self._lock.release()
+
+    def _runtime_key(self, generation: str, checkpoint_path: str) -> Any:
+        module = _RUNTIME_MODULES[generation]
+        common: dict[str, Any] = {
+            "checkpoint": checkpoint_path,
+            "model_device": self._resolve_device(self.settings.model_device, generation),
+            "codec_repo": str(self.settings.codec_repo),
+            "model_precision": str(self.settings.model_precision),
+            "codec_device": self._resolve_device(self.settings.codec_device, generation),
+            "codec_precision": str(self.settings.codec_precision),
+            "codec_deterministic_encode": bool(self.settings.codec_deterministic_encode),
+            "codec_deterministic_decode": bool(self.settings.codec_deterministic_decode),
+        }
+        if generation == GENERATION_V4:
+            # v5 のプログラムには無い設定。v4 のときだけ渡す。
+            common["compile_model"] = bool(self.settings.compile_model)
+            common["compile_dynamic"] = bool(self.settings.compile_dynamic)
+        return module.RuntimeKey(**common)
 
     @property
     def checkpoint_path(self) -> str | None:
@@ -76,11 +144,56 @@ class RuntimeManager:
 
     @property
     def is_loaded(self) -> bool:
-        return self._runtime is not None
+        return self._loaded is not None
 
     @property
     def is_loading(self) -> bool:
-        return self._runtime is None and self._lock.locked()
+        return self._loaded is None and self._lock.locked()
+
+    @property
+    def loaded_generation(self) -> str | None:
+        """読み込んだランタイムの世代。未読み込みなら None。"""
+        loaded = self._loaded
+        return None if loaded is None else loaded[1]
+
+    # ---- フォーク追加分: 選んでいるモデルの世代（v4 / v5） ----
+
+    @property
+    def selected_traits(self) -> ModelTraits:
+        """選んでいるモデルの世代・声質の説明の可否・速いモデルか。
+
+        一覧にあるモデルは一覧の値、ローカルのファイルは見出しから決める。
+        一覧に無い Hugging Face のリポジトリは v4 として扱う。
+        """
+        if self.settings.checkpoint is not None and str(self.settings.checkpoint).strip() != "":
+            return self._local_traits(Path(str(self.settings.checkpoint)).expanduser())
+        entry = catalog_entry(str(self.settings.hf_checkpoint))
+        if entry is None:
+            return _V4_TRAITS
+        return ModelTraits(entry.generation, entry.voice_caption_supported, entry.meanflow)
+
+    @property
+    def selected_generation(self) -> str:
+        return self.selected_traits.generation
+
+    @property
+    def selected_voice_caption_supported(self) -> bool:
+        return self.selected_traits.voice_caption_supported
+
+    @property
+    def selected_meanflow(self) -> bool:
+        return self.selected_traits.meanflow
+
+    def _local_traits(self, path: Path) -> ModelTraits:
+        try:
+            key = (str(path), path.stat().st_mtime_ns)
+        except OSError:
+            return _V4_TRAITS
+        traits = self._local_traits_cache.get(key)
+        if traits is None:
+            traits = local_checkpoint_traits(path)
+            self._local_traits_cache = {key: traits}
+        return traits
 
     # ---- フォーク追加分: 解放・切替（AlSlime のエンジン管理用） ----
 
@@ -144,8 +257,8 @@ class RuntimeManager:
 
     def _drop_runtime_locked(self) -> bool:
         """ロックを持った状態でランタイムの参照を外す。外した場合は真。"""
-        unloaded = self._runtime is not None
-        self._runtime = None
+        unloaded = self._loaded is not None
+        self._loaded = None
         self._checkpoint_path = None
         return unloaded
 
@@ -163,7 +276,7 @@ class RuntimeManager:
             pass
         logger.info("runtime unloaded")
 
-    def _resolve_checkpoint_path(self) -> str:
+    def _resolve_checkpoint_path(self, generation: str | None = None) -> str:
         if self.settings.checkpoint is not None and str(self.settings.checkpoint).strip() != "":
             path = Path(str(self.settings.checkpoint)).expanduser()
             if not path.is_file():
@@ -175,14 +288,15 @@ class RuntimeManager:
             raise ValueError("Set IRODORI_CHECKPOINT or IRODORI_HF_CHECKPOINT.")
         logger.info("downloading checkpoint assets from hf://%s", repo_id)
         t0 = time.perf_counter()
-        path = download_hf_checkpoint(repo_id)
+        module = _RUNTIME_MODULES[generation or self.selected_generation]
+        path = module.download_hf_checkpoint(repo_id)
         elapsed = time.perf_counter() - t0
         logger.info("checkpoint download/cache lookup completed in %.2fs", elapsed)
         return path
 
     @staticmethod
-    def _resolve_device(value: str) -> str:
+    def _resolve_device(value: str, generation: str = GENERATION_V5) -> str:
         raw = str(value).strip().lower()
         if raw in {"", "auto"}:
-            return default_runtime_device()
+            return _RUNTIME_MODULES[generation].default_runtime_device()
         return str(value)
