@@ -88,6 +88,8 @@ V4_UNSUPPORTED_OPTIONS = {
     "max_voice_len": "Use max_caption_len.",
     "max_style_len": "Use max_caption_len.",
     "speaker_uncond_mode": "Remove it.",
+    "rf_cuda_graph": "Remove it.",
+    "mf_cuda_graph": "Remove it.",
 }
 # v4 のモデルで、設定にも要求にも指定が無いときの値（v5 はモデルの既定に任せる）。
 V4_DEFAULT_NUM_STEPS = 40
@@ -141,6 +143,9 @@ class IrodoriOptions(BaseModel):
     rescale_k: float | None = None
     rescale_sigma: float | None = None
     context_kv_cache: bool | None = None
+    # v5 のみ。GPU のグラフ再生を切って、ふつうの実行経路で生成させるための項目。
+    rf_cuda_graph: bool | None = None
+    mf_cuda_graph: bool | None = None
     speaker_kv_scale: float | None = None
     speaker_kv_min_t: float | None = None
     speaker_kv_max_layers: int | None = None
@@ -1792,6 +1797,12 @@ def _build_sampling_request_v5(payload: SpeechRequest, voice: VoiceSpec) -> Samp
                 settings.default_context_kv_cache,
             )
         ),
+        # 指定されたときだけ渡し、無ければモデル側の既定（有効）に任せる。
+        **{
+            name: bool(value)
+            for name in ("rf_cuda_graph", "mf_cuda_graph")
+            if (value := _coalesce(getattr(opts, name), _extra(payload, name))) is not None
+        },
         speaker_kv_scale=_as_optional_float(
             _coalesce(opts.speaker_kv_scale, _extra(payload, "speaker_kv_scale"), None),
             "speaker_kv_scale",

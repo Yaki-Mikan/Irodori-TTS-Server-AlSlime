@@ -1607,6 +1607,24 @@ def test_v5_rejects_the_joint_guidance_mode(monkeypatch, nested):
     assert runtime.requests == []
 
 
+@pytest.mark.parametrize("nested", [True, False])
+def test_v5_passes_the_cuda_graph_switches_only_when_sent(monkeypatch, nested):
+    body = {"rf_cuda_graph": False, "mf_cuda_graph": False}
+
+    response, runtime = _speech(
+        monkeypatch, {"voice": "none", **({"irodori": body} if nested else body)}
+    )
+
+    assert response.status_code == 200
+    assert runtime.requests[0].rf_cuda_graph is False
+    assert runtime.requests[0].mf_cuda_graph is False
+
+    # 指定が無ければ渡さず、モデル側の既定（有効）のままにする。
+    response, runtime = _speech(monkeypatch, {"voice": "none"})
+    assert runtime.requests[0].rf_cuda_graph is True
+    assert runtime.requests[0].mf_cuda_graph is True
+
+
 def test_v5_voice_caption_replaces_the_default_voice(tmp_path, monkeypatch):
     (tmp_path / "speaker.wav").write_bytes(b"fake")
     monkeypatch.setattr(main.settings, "default_voice", "speaker")
@@ -1756,6 +1774,8 @@ def test_chunking_does_not_count_tags_as_length():
         ("max_voice_len", "Use max_caption_len."),
         ("max_style_len", "Use max_caption_len."),
         ("speaker_uncond_mode", "Remove it."),
+        ("rf_cuda_graph", "Remove it."),
+        ("mf_cuda_graph", "Remove it."),
     ],
 )
 @pytest.mark.parametrize("nested", [True, False])

@@ -5,6 +5,7 @@ import logging
 
 import uvicorn
 
+from . import PRELOADED_CUDA_LIBRARIES
 from .config import get_settings
 from .model_store import apply_models_dir
 
@@ -17,6 +18,10 @@ def main() -> None:
     settings = get_settings()
     # huggingface_hub が読み込まれる前（app の import 前）に保存先を固定する。
     logging.getLogger(__name__).info("models directory: %s", apply_models_dir(settings))
+    if PRELOADED_CUDA_LIBRARIES:
+        logging.getLogger(__name__).info(
+            "preloaded bundled CUDA libraries: %s", ", ".join(PRELOADED_CUDA_LIBRARIES)
+        )
     parser = argparse.ArgumentParser(description="Run the Irodori-TTS OpenAI-compatible API.")
     parser.add_argument("--host", default=settings.host)
     parser.add_argument("--port", type=int, default=settings.port)

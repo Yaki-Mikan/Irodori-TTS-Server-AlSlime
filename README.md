@@ -22,6 +22,7 @@
   - 世代は `GET /health` の `model.generation`（`v4` / `v5`）・`model.voice_caption_supported`（声質の説明を使えるか）・`model.meanflow`（速いモデルか）で返します。`GET /v1/runtime/models` の各モデルと `runtime` にも同じ項目が付きます
   - 読み上げ要求の項目と既定値は世代ごとに異なります。選んでいるモデルの世代に無い項目を送ると 400 を返します（下の「Model generations」）
   - v5 では、参照音声を持つ声と、声質の説明を使えないモデル（v5 Small MF）に対して送られた声質の説明（`voice_caption`）を、エラーにせず外して読み上げます
+- Linux では起動時に、Python 環境に同梱された GPU 計算ライブラリ（`libcublasLt` / `libcublas` / `libnvrtc`）を PyTorch より先に読み込みます。`LD_LIBRARY_PATH` に別のバージョンの CUDA が入っている環境（CUDA 入りのコンテナイメージなど）で、ライブラリの組が食い違って読み上げが `CUBLAS_STATUS_NOT_INITIALIZED` で失敗するのを防ぐためです（下の「Installation」の注意）
 
 導入方法・起動方法・API仕様は、上の変更点を除いて本家と同じです。以下は本家ドキュメントに、本フォークの違い（v4 のモデルの扱いなど）を書き足したものです。本家サーバーにあって本フォークに無い機能（続きの読み上げ、長さの予測、同時要求のまとめ処理）は載せていません。
 
@@ -88,6 +89,26 @@ The PyTorch backend extras are mutually exclusive. The `cu128` extra uses the Py
 After syncing with a backend extra, use `uv run --no-sync ...` for the commands
 below to avoid re-syncing the environment without the selected PyTorch backend
 extra.
+
+Notes for this fork (Linux with an NVIDIA GPU):
+
+- Install with `uv sync` so that the versions in `uv.lock` are used. `torchcodec` must
+  stay on 0.10.x to match PyTorch 2.10. If you install with `uv pip install` instead, do
+  not pass `--torch-backend` for `torchcodec`: the CUDA build of `torchcodec` needs NVIDIA
+  NPP libraries that the Python environment does not bundle. The CPU build from PyPI is
+  enough.
+- If `LD_LIBRARY_PATH` points at another CUDA version (for example `/usr/local/cuda/lib64`
+  in a CUDA container image), the dynamic linker can pair the bundled `libcublas` with the
+  system `libcublasLt`, and every synthesis fails with
+  `CUDA error: CUBLAS_STATUS_NOT_INITIALIZED when calling cublasSgemm`. The server preloads
+  the bundled libraries at startup to avoid this, and logs them as
+  `preloaded bundled CUDA libraries: ...`. If the error still appears, put the bundled
+  directories first before starting the server:
+
+  ```bash
+  N="$PWD/.venv/lib/python3.12/site-packages/nvidia"
+  export LD_LIBRARY_PATH="$N/cublas/lib:$N/cuda_nvrtc/lib:${LD_LIBRARY_PATH:-}"
+  ```
 
 By default, the server downloads [`Aratako/Irodori-TTS-v5-Small`](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) and its bundled tokenizer from Hugging Face when the model is first loaded. In this fork the files are stored under `IRODORI_MODELS_DIR` (default `models/`). To use a local checkpoint, set:
 
@@ -261,6 +282,7 @@ replacement; a `null` value counts as not sent.
 | Caption length | `max_voice_len`, `max_style_len` | `max_caption_len` |
 | `cfg_guidance_mode` | `independent`, `alternating` | `independent`, `joint`, `alternating` |
 | `speaker_uncond_mode` | yes | no |
+| `rf_cuda_graph`, `mf_cuda_graph` | yes (default: enabled) | no |
 | Inline tags in `input` | yes | no |
 | Default `num_steps` | model default (40; MeanFlow 4) | 40 |
 | Default `max_seconds` | checkpoint limit (60 seconds for v5 Small) | 30 seconds |
