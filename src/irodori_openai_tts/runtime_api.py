@@ -49,10 +49,11 @@ RUNTIME_PROFILES: list[dict[str, Any]] = [
 DEFAULT_PROFILE_ID = "normal"
 
 # 本体（音声を生成するモデル）の計算精度。コーデックは対象外で常に既定のまま。
-# bf16 は CUDA / XPU でしか動かないため、使えない環境では選択肢から外す。
+# bf16 は CUDA / XPU、fp16 は CUDA でしか動かないため、使えない環境では選択肢から外す。
 MODEL_PRECISIONS: list[dict[str, str]] = [
     {"id": "fp32", "label": "fp32（高精度・重い）"},
     {"id": "bf16", "label": "bf16（省メモリ・高速）"},
+    {"id": "fp16", "label": "fp16（省メモリ・高速。v4 と量子化のモデルは bf16 で動作）"},
 ]
 
 # 起動時に Settings へ実際に適用したプロファイルと計算精度
@@ -76,10 +77,12 @@ def _detect_available_precisions(settings: Settings) -> list[str]:
         import torch
     except ImportError:
         return ["fp32"]
-    accelerated = torch.cuda.is_available()
-    if not accelerated and hasattr(torch, "xpu"):
-        accelerated = bool(torch.xpu.is_available())
-    return ["fp32", "bf16"] if accelerated else ["fp32"]
+    if torch.cuda.is_available():
+        # ROCm も cuda として見えるが、fp16 には対応していない。
+        return ["fp32", "bf16", "fp16"] if torch.version.cuda else ["fp32", "bf16"]
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return ["fp32", "bf16"]
+    return ["fp32"]
 
 
 def _load_profile_file() -> dict[str, Any]:

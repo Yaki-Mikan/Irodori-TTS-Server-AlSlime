@@ -14,9 +14,10 @@
 - ランタイム管理 API を追加しています。AlSlime のエンジン管理（モデルの一覧・ダウンロード・削除・ロード／オフロード・動作モード・サーバー再起動）がこのサーバーに対して使えます
   - `GET /v1/runtime/models`（選べるモデルの一覧。各モデルのおおよその容量・ダウンロード済みか・ロード中か、コーデックの状態、ダウンロードの進捗、現在のロード状態）／`POST /v1/runtime/model`（チェックポイント切替＋ロード。ローカルパスまたは Hugging Face リポジトリID。ロードまで成功したモデルは `runtime_profile.json` へ記憶し、次回起動時はそのモデルを選んだ状態で始めます。記憶したローカルファイルが無くなっていた場合と、記憶したモデルを `POST /v1/runtime/models/delete` で削除した場合は既定のモデルに戻ります）／`POST /v1/runtime/unload`（メモリからの解放）
   - `POST /v1/runtime/models/download`（一覧のモデルをバックグラウンドで取得。初回はコーデックも一緒に取得）／`GET /v1/runtime/models/download/status`（進捗。`phase` は `idle` / `codec` / `model` / `done` / `error`）／`POST /v1/runtime/models/delete`（保存場所から削除。ロード中・取得中のモデルは 409）
-  - `GET /v1/runtime/profiles`／`POST /v1/runtime/profile`（動作モード。通常モード／省メモリモード（codec を CPU へ）と、本体の計算精度 `model_precision`（`fp32` / `bf16`。`bf16` は CUDA / XPU のときだけ選べます）。どちらも省略可で、送った項目だけが `runtime_profile.json` へ保存され、次回起動から有効）
+  - `GET /v1/runtime/profiles`／`POST /v1/runtime/profile`（動作モード。通常モード／省メモリモード（codec を CPU へ）と、本体の計算精度 `model_precision`（`fp32` / `bf16` / `fp16`。`bf16` は CUDA / XPU、`fp16` は CUDA のときだけ選べます。`fp16` で動かない v4 のモデルと量子化モデルは `bf16` で読み込みます）。どちらも省略可で、送った項目だけが `runtime_profile.json` へ保存され、次回起動から有効）
   - `POST /v1/runtime/restart`（サーバー自身の再起動。`python -m irodori_openai_tts` 起動を前提に自己再実行します。コンテナ運用では再起動ポリシーでの復帰でも成立します）
 - Hugging Face から取得したモデル（本体・トークナイザ・コーデック）の保存場所を `IRODORI_MODELS_DIR`（既定 `models/`、作業ディレクトリ基準）に固定しています。`HF_HOME` の `hub` 配下だけがここへ移り、トークンなどは `HF_HOME` のままです
+- Linux の CUDA 環境では、v5 の `fp16` / `bf16` で高速な計算処理を使います。最初の1回は準備に数十秒かかることがあります。既定では、初めての長さの文のたびに速い処理を測って選ぶため、その分も待ちます。環境変数 `IRODORI_AUTOTUNE=off` でこの計測を省けます。準備の結果は `~/.triton/cache`（`TRITON_CACHE_DIR` で変更可）に残り、次の起動から使い回します
 - 起動スクリプトとして `start_irodori_server.bat`（Windows）と `start_irodori_server.sh`（Linux。**動作未確認**）を同梱しています。どちらも uv の取得・Python 環境の準備・起動までを行い、`uv.lock` が変わったときだけ環境を作り直します
 - `GET /health` に `voice_api_capabilities` ブロック（`latent_upload` / `unicode_voice_id` / `runtime_api` / `audio_to_latent` / `model_generation` / `inline_reference`）を追加し、AlSlime が接続先サーバーの対応状況を自動判定できるようにしています
 - Irodori-TTS の v5 と v4 の両方のモデルを選べます。v5 のプログラム（`irodori_tts`）に加えて、v4 のプログラムを別の名前（`src/irodori_tts_v4/`。Irodori-TTS のタグ `v4` をそのまま同梱）で持ち、選んでいるモデルの世代に合った方で読み込みます。本家サーバーは v5 専用です
@@ -748,8 +749,8 @@ All environment variables use the `IRODORI_` prefix. Request fields override the
 | `IRODORI_MODELS_DIR` | `models` | (AlSlime fork) Where downloaded checkpoints, tokenizers and the codec are stored (`HF_HUB_CACHE`). Relative to the working directory. |
 | `IRODORI_MODEL_DEVICE` | `auto` | `auto`, `cuda`, `mps`, or `cpu`. |
 | `IRODORI_CODEC_DEVICE` | `auto` | `auto`, `cuda`, `mps`, or `cpu`. |
-| `IRODORI_MODEL_PRECISION` | `fp32` | `fp32` or `bf16`. |
-| `IRODORI_CODEC_PRECISION` | `fp32` | `fp32` or `bf16`. |
+| `IRODORI_MODEL_PRECISION` | `fp32` | `fp32`, `bf16` or `fp16` (CUDA only; v4 and quantized checkpoints load in `bf16` instead). |
+| `IRODORI_CODEC_PRECISION` | `fp32` | `fp32`, `bf16` or `fp16` (CUDA only; v4 checkpoints use `bf16` instead). |
 | `IRODORI_COMPILE_MODEL` | `false` | (v4 only) Enable `torch.compile` for core inference methods. Keep disabled when using dynamic LoRA adapters. |
 | `IRODORI_COMPILE_DYNAMIC` | `false` | (v4 only) Use `dynamic=True` for `torch.compile`. |
 | `IRODORI_PRELOAD` | `false` | Load the model during startup. |

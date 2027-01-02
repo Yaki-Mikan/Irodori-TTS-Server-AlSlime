@@ -51,6 +51,33 @@ def local_checkpoint_traits(path: Path) -> ModelTraits:
     return ModelTraits(GENERATION_V5, voice_caption_supported=not meanflow, meanflow=meanflow)
 
 
+def _supported_precision(precision: str, generation: str) -> str:
+    """その世代のプログラムで使える計算精度。
+
+    v4 のプログラムは fp16 に対応していない。fp16 を選んだまま v4 のモデルへ
+    切り替えても読み込めるように、同じ半精度の bf16 を使う。
+    """
+    value = str(precision).strip().lower()
+    return "bf16" if generation == GENERATION_V4 and value == "fp16" else value
+
+
+def _is_quantized(checkpoint_path: str) -> bool:
+    try:
+        metadata, _config, _text_encoder = v5_checkpoint.read_export_header(Path(checkpoint_path))
+        return v5_checkpoint.parse_quantization_metadata(metadata) is not None
+    except Exception:  # 読めないファイルの扱いは、この後の読み込みに任せる。
+        return False
+
+
+def _supported_model_precision(precision: str, generation: str, checkpoint_path: str) -> str:
+    """本体の計算精度。
+
+    量子化モデルは bf16 用に作られていて、fp16 では音声が壊れた値（NaN）になる。
+    """
+    value = _supported_precision(precision, generation)
+    return "bf16" if value == "fp16" and _is_quantized(checkpoint_path) else value
+
+
 class RuntimeLoadTimeoutError(RuntimeError):
     pass
 
@@ -126,9 +153,11 @@ class RuntimeManager:
             "checkpoint": checkpoint_path,
             "model_device": self._resolve_device(self.settings.model_device, generation),
             "codec_repo": str(self.settings.codec_repo),
-            "model_precision": str(self.settings.model_precision),
+            "model_precision": _supported_model_precision(
+                self.settings.model_precision, generation, checkpoint_path
+            ),
             "codec_device": self._resolve_device(self.settings.codec_device, generation),
-            "codec_precision": str(self.settings.codec_precision),
+            "codec_precision": _supported_precision(self.settings.codec_precision, generation),
             "codec_deterministic_encode": bool(self.settings.codec_deterministic_encode),
             "codec_deterministic_decode": bool(self.settings.codec_deterministic_decode),
         }

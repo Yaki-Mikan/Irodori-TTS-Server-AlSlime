@@ -1260,7 +1260,7 @@ wheels = [
 [[package]]
 name = "irodori-tts"
 version = "0.1.0"
-source = { git = "https://github.com/Aratako/Irodori-TTS.git?rev=039f695e2b05b9fa907e082eaf636ab9039635da#039f695e2b05b9fa907e082eaf636ab9039635da" }
+source = { git = "https://github.com/Aratako/Irodori-TTS.git?rev=ee0d11b343646317a147f5ffc7afc01452ed309b#ee0d11b343646317a147f5ffc7afc01452ed309b" }
 dependencies = [
     { name = "dacvae" },
     { name = "datasets" },
@@ -1348,7 +1348,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "huggingface-hub", specifier = ">=0.34.0" },
-    { name = "irodori-tts", git = "https://github.com/Aratako/Irodori-TTS.git?rev=039f695e2b05b9fa907e082eaf636ab9039635da" },
+    { name = "irodori-tts", git = "https://github.com/Aratako/Irodori-TTS.git?rev=ee0d11b343646317a147f5ffc7afc01452ed309b" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "python-dotenv", specifier = ">=1.0.1" },

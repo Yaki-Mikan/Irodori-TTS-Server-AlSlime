@@ -197,3 +197,21 @@ def test_model_endpoint_remembers_only_loaded_checkpoint(profile_file, monkeypat
     saved = json.loads(profile_file.read_text(encoding="utf-8"))
     assert saved["checkpoint"] == "Aratako/Irodori-TTS-v4-Large"
     assert saved["checkpoint_local"] is False
+
+
+@pytest.mark.parametrize(
+    ("cuda", "cuda_version", "expected"),
+    [
+        (True, "12.8", ["fp32", "bf16", "fp16"]),
+        # ROCm も cuda として見えるが、fp16 には対応していない。
+        (True, None, ["fp32", "bf16"]),
+        (False, None, ["fp32"]),
+    ],
+)
+def test_fp16_is_offered_only_on_cuda(monkeypatch, cuda, cuda_version, expected):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(torch.version, "cuda", cuda_version)
+    monkeypatch.setattr(torch.xpu, "is_available", lambda: False)
+    assert runtime_api._detect_available_precisions(_settings()) == expected

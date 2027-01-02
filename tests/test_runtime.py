@@ -327,3 +327,50 @@ def test_runtime_get_rejects_a_request_prepared_for_another_generation(monkeypat
     with pytest.raises(RuntimeGenerationChangedError, match="selected model changed"):
         manager.get("v5")
 
+
+@pytest.mark.parametrize(
+    ("generation", "precision", "expected"),
+    [("v5", "fp16", "fp16"), ("v4", "fp16", "bf16"), ("v4", "fp32", "fp32"), ("v5", "BF16", "bf16")],
+)
+def test_runtime_key_uses_a_precision_the_generation_supports(generation, precision, expected):
+    settings = Settings(
+        model_device="cpu",
+        codec_device="cpu",
+        model_precision=precision,
+        codec_precision=precision,
+        _env_file=None,
+    )
+    key = RuntimeManager(settings)._runtime_key(generation, "model.safetensors")
+    assert (key.model_precision, key.codec_precision) == (expected, expected)
+
+
+@pytest.mark.parametrize(("quantized", "expected"), [(True, "bf16"), (False, "fp16")])
+def test_runtime_key_does_not_use_fp16_for_a_quantized_model(tmp_path, quantized, expected):
+    import json
+
+    import torch
+    from irodori_tts.checkpoint import build_export_metadata
+    from irodori_tts.quantization import torchao
+    from safetensors.torch import save_file
+
+    metadata = build_export_metadata({"prefix_dim": 8}, None)
+    if quantized:
+        metadata[torchao.QUANTIZATION_METADATA_KEY] = json.dumps(
+            {
+                "format_version": torchao.QUANTIZATION_FORMAT_VERSION,
+                "backend": torchao.QUANTIZATION_BACKEND,
+                "quantization_type": sorted(torchao.QUANTIZATION_TYPES)[0],
+            }
+        )
+    path = tmp_path / "model.safetensors"
+    save_file({"w": torch.zeros(1)}, str(path), metadata=metadata)
+
+    settings = Settings(
+        model_device="cpu",
+        codec_device="cpu",
+        model_precision="fp16",
+        codec_precision="fp16",
+        _env_file=None,
+    )
+    key = RuntimeManager(settings)._runtime_key("v5", str(path))
+    assert (key.model_precision, key.codec_precision) == (expected, "fp16")
