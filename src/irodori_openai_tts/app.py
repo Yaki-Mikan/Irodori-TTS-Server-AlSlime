@@ -15,7 +15,7 @@ import logging  # noqa: E402
 import re  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
-from collections.abc import AsyncIterator, Mapping  # noqa: E402
+from collections.abc import AsyncIterator, Callable, Mapping  # noqa: E402
 from contextlib import asynccontextmanager  # noqa: E402
 from dataclasses import replace  # noqa: E402
 from functools import partial  # noqa: E402
@@ -51,6 +51,7 @@ from .audio import (  # noqa: E402
     encode_audio,
     normalize_response_format,
 )
+from .inline_reference import InlineReferenceStore, ReferenceTooLargeError  # noqa: E402
 from .model_catalog import CATALOG, GENERATION_V5, catalog_entry  # noqa: E402
 from .runtime import (  # noqa: E402
     RuntimeGenerationChangedError,
@@ -113,6 +114,10 @@ class IrodoriOptions(BaseModel):
     ref_latent: str | None = None
     ref_latents: list[str] | None = None
     ref_embed: str | None = None
+    # フォーク追加分: 参照音声そのもの。{"filename": 名前, "data": base64}。
+    # 中身の確かめは InlineReferenceStore で行う（型の検証に任せると、断るときの
+    # 応答に送られた中身が丸ごと入ることがある）。
+    ref_file: Any = None
     no_ref: bool | None = None
     seconds: float | None = None
     duration_scale: float | None = None
@@ -182,12 +187,14 @@ settings = get_settings()
 runtime_api.apply_saved_profile(settings)
 runtime_manager = RuntimeManager(settings)
 voice_registry = VoiceRegistry(settings)
+inline_references = InlineReferenceStore(settings.port)
 model_downloader = model_store.ModelDownloader(settings)
 
 
 def startup() -> None:
     voices_dir = voice_registry.ensure_dir()
     logger.info("voices directory: %s", voices_dir)
+    inline_references.clear()
     if settings.preload:
         logger.info("preload enabled; loading runtime during startup")
         runtime_manager.get()
@@ -266,6 +273,8 @@ def health() -> dict[str, Any]:
             "audio_to_latent": True,
             # model.generation などで、選んでいるモデルの世代（v4 / v5）を返す。
             "model_generation": True,
+            # 読み上げの要求に参照音声そのもの（irodori.ref_file）を載せられる。
+            "inline_reference": True,
         },
         "model": {
             "id": settings.model_name,
@@ -745,6 +754,32 @@ def restart_runtime() -> dict[str, Any]:
 
 @app.post("/v1/audio/speech", dependencies=[Depends(require_auth)])
 async def create_speech(payload: SpeechRequest) -> Response:
+    # フォーク追加分: 要求に載せて送られた参照音声は、この要求の間だけ一時ファイルに置く。
+    ref_file = _sent_option(payload, "ref_file")
+    if ref_file is None:
+        return await _create_speech(payload)
+    try:
+        path, voice = await _run_blocking(inline_references.write, ref_file)
+    except ReferenceTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    remove = partial(inline_references.remove, path)
+    response = None
+    try:
+        response = await _create_speech(payload, voice, remove)
+        return response
+    finally:
+        # 少しずつ返す応答は、この後に合成するため、返し終えてから自分で消す。
+        if not isinstance(response, StreamingResponse):
+            remove()
+
+
+async def _create_speech(
+    payload: SpeechRequest,
+    inline_voice: VoiceSpec | None = None,
+    on_stream_end: Callable[[], None] | None = None,
+) -> Response:
     # 要求はモデルの読み込みより先に組み立てるため、世代は選んでいるモデルから決める。
     # 途中でモデルが切り替わっても食い違わないよう、ここで一度だけ読む。
     generation = runtime_manager.selected_generation
@@ -759,7 +794,7 @@ async def create_speech(payload: SpeechRequest) -> Response:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     request_started_at = time.perf_counter()
-    voice = _resolve_voice(payload, generation)
+    voice = _resolve_voice(payload, generation, inline_voice)
     logger.info(
         "speech synthesis started: model=%s generation=%s voice=%s format=%s chars=%d",
         payload.model,
@@ -784,6 +819,7 @@ async def create_speech(payload: SpeechRequest) -> Response:
             response_format,
             request_started_at,
             generation,
+            on_stream_end,
         )
 
     try:
@@ -894,7 +930,11 @@ def _voice_has_reference(voice: VoiceSpec) -> bool:
     )
 
 
-def _resolve_voice(payload: SpeechRequest, generation: str) -> VoiceSpec:
+def _resolve_voice(
+    payload: SpeechRequest,
+    generation: str,
+    inline_voice: VoiceSpec | None = None,
+) -> VoiceSpec:
     options = payload.irodori
     explicit_ref_wav = options.ref_wav
     explicit_ref_wavs = options.ref_wavs
@@ -922,6 +962,13 @@ def _resolve_voice(payload: SpeechRequest, generation: str) -> VoiceSpec:
         or explicit_ref_latents is not None
         or explicit_ref_embed is not None
     )
+    if inline_voice is not None:
+        if explicit_no_ref or has_explicit_reference:
+            raise HTTPException(
+                status_code=400,
+                detail="ref_file cannot be combined with no_ref or another reference input.",
+            )
+        return inline_voice
     if explicit_no_ref and has_explicit_reference:
         raise HTTPException(
             status_code=400,
@@ -1228,12 +1275,29 @@ async def _synthesize_chunks(
     )
 
 
+class _ClosingStreamingResponse(StreamingResponse):
+    """フォーク追加分: 返し終えたとき、途中で切られたとき、返し始める前に切られたときの
+    どれでも、最後に on_close を一度だけ呼ぶ応答。
+    """
+
+    def __init__(self, *args: Any, on_close: Callable[[], None], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
+
+
 def _stream_speech_response(
     sampling_request: Any,
     chunks: list[str],
     response_format: str,
     request_started_at: float,
     generation: str | None = None,
+    on_close: Callable[[], None] | None = None,
 ) -> StreamingResponse:
     async def events() -> AsyncIterator[str]:
         completed = 0
@@ -1307,7 +1371,10 @@ def _stream_speech_response(
             )
             yield _sse_event("done", {"chunks": completed})
 
-    return StreamingResponse(
+    response_type = StreamingResponse
+    if on_close is not None:
+        response_type = partial(_ClosingStreamingResponse, on_close=on_close)
+    return response_type(
         events(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

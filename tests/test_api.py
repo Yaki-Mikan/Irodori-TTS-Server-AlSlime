@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 import soundfile as sf
@@ -13,6 +14,8 @@ import torch
 from fastapi.testclient import TestClient
 
 from irodori_openai_tts import app as main
+from irodori_openai_tts import inline_reference
+from irodori_openai_tts.inline_reference import InlineReferenceStore
 from irodori_openai_tts.runtime import (
     RuntimeGenerationChangedError,
     RuntimeInUseError,
@@ -1958,3 +1961,190 @@ def test_speech_stream_reports_a_model_change_as_an_error_event(monkeypatch):
     assert events[0][1]["error"]["type"] == "invalid_request_error"
     assert runtime.requests == []
 
+
+# ---- フォーク追加分: 要求に載せて送る参照音声 ----
+
+
+@pytest.fixture
+def inline_store(tmp_path, monkeypatch):
+    store = InlineReferenceStore(0)
+    store.root = tmp_path / "inline"
+    monkeypatch.setattr(main, "inline_references", store)
+    return store
+
+
+def _ref_file(filename: str, content: bytes = b"reference") -> dict[str, str]:
+    return {"filename": filename, "data": base64.b64encode(content).decode("ascii")}
+
+
+def _left(store) -> list[str]:
+    return sorted(path.name for path in store.root.iterdir()) if store.root.is_dir() else []
+
+
+class ReadingRuntime(FakeRuntime):
+    """合成のときに参照のファイルを読み、中身と場所を控える。"""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.references: list[tuple[str, str, bytes]] = []
+
+    def synthesize(self, req, *, log_fn=None):
+        for field in ("ref_wav", "ref_latent", "ref_embed"):
+            value = getattr(req, field)
+            if value is not None:
+                path = Path(value)
+                self.references.append((field, path.name, path.read_bytes()))
+        return super().synthesize(req, log_fn=log_fn)
+
+
+def _inline_speech(monkeypatch, irodori, runtime=None, **extra):
+    runtime = runtime or ReadingRuntime()
+    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(runtime=runtime))
+    response = TestClient(main.app).post(
+        "/v1/audio/speech",
+        json={"model": "irodori-tts", "input": "こんにちは。次です。", "irodori": irodori, **extra},
+    )
+    return response, runtime
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("filename", "field", "suffix"),
+    [
+        ("声.WAV", "ref_wav", ".wav"),
+        ("voice.pt", "ref_latent", ".pt"),
+        ("../../voice.speaker.safetensors", "ref_embed", ".speaker.safetensors"),
+    ],
+)
+def test_inline_reference_is_used_and_removed(
+    monkeypatch, inline_store, stream, filename, field, suffix
+):
+    irodori = {
+        "ref_file": _ref_file(filename),
+        "voice_caption": "若い女性の声。",
+        "chunking_enabled": True,
+        "chunk_min_chars": 1,
+    }
+    extra = {"stream_format": "sse"} if stream else {}
+    response, runtime = _inline_speech(monkeypatch, irodori, **extra)
+
+    assert response.status_code == 200
+    if stream:
+        # 最後の区切りまで返してから消える。
+        assert [event for event, _ in sse_events(response.text)] == [
+            "audio_chunk",
+            "audio_chunk",
+            "done",
+        ]
+    assert len(runtime.references) == 2
+    for used_field, name, content in runtime.references:
+        assert (used_field, content) == (field, b"reference")
+        assert name.endswith(suffix) and "voice" not in name
+    # 参照を持つ声として扱い、声質の説明は外す。
+    assert runtime.requests[0].voice_caption is None
+    assert _left(inline_store) == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_inline_reference_is_removed_when_synthesis_fails(monkeypatch, inline_store, stream):
+    extra = {"stream_format": "sse"} if stream else {}
+    response, runtime = _inline_speech(
+        monkeypatch,
+        {"ref_file": _ref_file("a.wav")},
+        runtime=ReadingRuntime(exc=ValueError("bad reference")),
+        **extra,
+    )
+    assert response.status_code == (200 if stream else 400)
+    assert "bad reference" in response.text
+    assert len(runtime.references) == 1
+    assert _left(inline_store) == []
+
+
+@pytest.mark.parametrize(
+    ("irodori", "status"),
+    [
+        ({"ref_file": "voice.wav"}, 400),
+        ({"ref_file": {"filename": "a.wav"}}, 400),
+        ({"ref_file": {"data": "cmVm"}}, 400),
+        ({"ref_file": {"filename": "a.wav", "data": "not base64!"}}, 400),
+        ({"ref_file": {"filename": "a.txt", "data": "cmVm"}}, 400),
+        ({"ref_file": _ref_file("a.wav"), "ref_wav": "b.wav"}, 400),
+        ({"ref_file": _ref_file("a.wav"), "ref_latents": ["b.pt"]}, 400),
+        ({"ref_file": _ref_file("a.wav"), "no_ref": True}, 400),
+        ({"ref_file": _ref_file("a.wav", b"x" * 33)}, 413),
+        ({"ref_file": _ref_file("a.wav", b"x" * 300)}, 413),
+    ],
+)
+def test_inline_reference_rejects_unusable_input(monkeypatch, inline_store, irodori, status):
+    monkeypatch.setattr(inline_reference, "MAX_REFERENCE_BYTES", 32)
+    monkeypatch.setattr(inline_reference, "MAX_ENCODED_LENGTH", 44)
+    response, runtime = _inline_speech(monkeypatch, irodori)
+    assert response.status_code == status
+    assert runtime.requests == []
+    assert _left(inline_store) == []
+
+
+def test_inline_reference_is_removed_when_the_client_leaves_before_the_stream_starts(
+    monkeypatch, inline_store
+):
+    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(runtime=ReadingRuntime()))
+    payload = main.SpeechRequest(
+        model="irodori-tts",
+        input="こんにちは。",
+        stream_format="sse",
+        irodori={"ref_file": _ref_file("a.wav")},
+    )
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        raise OSError("disconnected")
+
+    async def run_test():
+        response = await main.create_speech(payload)
+        assert len(_left(inline_store)) == 1
+        try:
+            await response({"type": "http", "asgi": {"spec_version": "2.0"}}, receive, send)
+        except Exception:
+            pass
+
+    asyncio.run(run_test())
+    assert _left(inline_store) == []
+
+
+def test_inline_reference_leftovers_are_cleared_at_startup(monkeypatch, inline_store):
+    inline_store.root.mkdir()
+    (inline_store.root / "left.wav").write_bytes(b"old")
+    monkeypatch.setattr(main.settings, "preload", False)
+    main.startup()
+    assert _left(inline_store) == []
+
+
+def test_inline_reference_removal_is_retried_while_the_file_is_in_use(
+    tmp_path, monkeypatch, inline_store
+):
+    monkeypatch.setattr(inline_reference, "REMOVE_RETRY_SECONDS", 0.01)
+    path = tmp_path / "used.wav"
+    path.write_bytes(b"x")
+    unlink = Path.unlink
+    calls = []
+    removed = threading.Event()
+
+    def busy_once(self, missing_ok=False):
+        calls.append(self)
+        if len(calls) == 1:
+            raise PermissionError("in use")
+        unlink(self, missing_ok=missing_ok)
+        removed.set()
+
+    monkeypatch.setattr(Path, "unlink", busy_once)
+    inline_store.remove(path)
+    assert removed.wait(5)
+    assert not path.exists()
+
+
+def test_health_reports_inline_reference_capability(monkeypatch):
+    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager())
+    body = TestClient(main.app).get("/health").json()
+    assert body["voice_api_capabilities"]["inline_reference"] is True

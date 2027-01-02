@@ -10,6 +10,7 @@
 - `GET/DELETE /v1/audio/voices/{voice_id}` が latent／Speaker Inversion の Voice ファイルも管理対象にします（ディレクトリスキャンが認識する範囲と Voice ファイル API の管理範囲を揃える拡張です）
 - `voice_id` に日本語などの非ASCII文字を使えます（ファイル名として使えない文字 `\ / : * ? " < > |`・制御文字・`.` `..` のみ拒否）。キャラクター名をそのまま Voice ID にできます
 - `POST /v1/audio/voices/from-audio` を追加しています。参照音声をサーバー側で latent に変換して登録（`mode=register`）またはダウンロード（`mode=download`）できます
+- 読み上げの要求に、参照音声そのものを載せられます（`irodori.ref_file`）。声を登録しておく必要がなく、受け取ったファイルは要求が終わると消えます（下の「Reference voices」の表）
 - ランタイム管理 API を追加しています。AlSlime のエンジン管理（モデルの一覧・ダウンロード・削除・ロード／オフロード・動作モード・サーバー再起動）がこのサーバーに対して使えます
   - `GET /v1/runtime/models`（選べるモデルの一覧。各モデルのおおよその容量・ダウンロード済みか・ロード中か、コーデックの状態、ダウンロードの進捗、現在のロード状態）／`POST /v1/runtime/model`（チェックポイント切替＋ロード。ローカルパスまたは Hugging Face リポジトリID。ロードまで成功したモデルは `runtime_profile.json` へ記憶し、次回起動時はそのモデルを選んだ状態で始めます。記憶したローカルファイルが無くなっていた場合と、記憶したモデルを `POST /v1/runtime/models/delete` で削除した場合は既定のモデルに戻ります）／`POST /v1/runtime/unload`（メモリからの解放）
   - `POST /v1/runtime/models/download`（一覧のモデルをバックグラウンドで取得。初回はコーデックも一緒に取得）／`GET /v1/runtime/models/download/status`（進捗。`phase` は `idle` / `codec` / `model` / `done` / `error`）／`POST /v1/runtime/models/delete`（保存場所から削除。ロード中・取得中のモデルは 409）
@@ -17,7 +18,7 @@
   - `POST /v1/runtime/restart`（サーバー自身の再起動。`python -m irodori_openai_tts` 起動を前提に自己再実行します。コンテナ運用では再起動ポリシーでの復帰でも成立します）
 - Hugging Face から取得したモデル（本体・トークナイザ・コーデック）の保存場所を `IRODORI_MODELS_DIR`（既定 `models/`、作業ディレクトリ基準）に固定しています。`HF_HOME` の `hub` 配下だけがここへ移り、トークンなどは `HF_HOME` のままです
 - 起動スクリプトとして `start_irodori_server.bat`（Windows）と `start_irodori_server.sh`（Linux。**動作未確認**）を同梱しています。どちらも uv の取得・Python 環境の準備・起動までを行い、`uv.lock` が変わったときだけ環境を作り直します
-- `GET /health` に `voice_api_capabilities` ブロック（`latent_upload` / `unicode_voice_id` / `runtime_api` / `audio_to_latent` / `model_generation`）を追加し、AlSlime が接続先サーバーの対応状況を自動判定できるようにしています
+- `GET /health` に `voice_api_capabilities` ブロック（`latent_upload` / `unicode_voice_id` / `runtime_api` / `audio_to_latent` / `model_generation` / `inline_reference`）を追加し、AlSlime が接続先サーバーの対応状況を自動判定できるようにしています
 - Irodori-TTS の v5 と v4 の両方のモデルを選べます。v5 のプログラム（`irodori_tts`）に加えて、v4 のプログラムを別の名前（`src/irodori_tts_v4/`。Irodori-TTS のタグ `v4` をそのまま同梱）で持ち、選んでいるモデルの世代に合った方で読み込みます。本家サーバーは v5 専用です
   - 世代は `GET /health` の `model.generation`（`v4` / `v5`）・`model.voice_caption_supported`（声質の説明を使えるか）・`model.meanflow`（速いモデルか）で返します。`GET /v1/runtime/models` の各モデルと `runtime` にも同じ項目が付きます
   - 読み上げ要求の項目と既定値は世代ごとに異なります。選んでいるモデルの世代に無い項目を送ると 400 を返します（下の「Model generations」）
@@ -26,7 +27,7 @@
 
 導入方法・起動方法・API仕様は、上の変更点を除いて本家と同じです。以下は本家ドキュメントに、本フォークの違い（v4 のモデルの扱いなど）を書き足したものです。本家サーバーにあって本フォークに無い機能（続きの読み上げ、長さの予測、同時要求のまとめ処理）は載せていません。
 
-For non-Japanese readers: this fork extends the voice file API for [AlSlime](https://github.com/Yaki-Mikan/alslime) integration — latent (`.pt`/`.pth`) and speaker-inversion uploads, non-ASCII voice ids, API deletion of latent voices — and adds a `voice_api_capabilities` block to `GET /health` so clients can detect these extensions. It serves both Irodori-TTS v5 and v4 checkpoints (the upstream server is v5 only); see [Model generations](#model-generations). MIT License, unchanged. Everything below is the upstream documentation with the differences of this fork written in.
+For non-Japanese readers: this fork extends the voice file API for [AlSlime](https://github.com/Yaki-Mikan/alslime) integration — latent (`.pt`/`.pth`) and speaker-inversion uploads, non-ASCII voice ids, API deletion of latent voices, reference files sent inside a speech request — and adds a `voice_api_capabilities` block to `GET /health` so clients can detect these extensions. It serves both Irodori-TTS v5 and v4 checkpoints (the upstream server is v5 only); see [Model generations](#model-generations). MIT License, unchanged. Everything below is the upstream documentation with the differences of this fork written in.
 
 ---
 
@@ -522,6 +523,7 @@ Common `irodori` options:
 | `first_sentence_chunk_min_chars` | Optional minimum non-space characters used only for splitting the first sentence. |
 | `ref_wav` / `ref_latent` | One reference waveform or precomputed latent path. |
 | `ref_wavs` / `ref_latents` | Ordered arrays of reference paths. The runtime concatenates them and applies the reference-duration limit. Do not combine singular and plural reference fields. |
+| `ref_file` | (this fork) One reference file sent in the request itself: `{"filename": "voice.wav", "data": "<base64>"}`. Do not combine with the other reference fields or `no_ref`. |
 | `max_ref_seconds` | Override the reference-duration limit. When omitted, the checkpoint value is used (120 seconds for v5 Small and v4 Small); legacy checkpoints fall back to 30 seconds. |
 | `voice_caption` | (v5) Description of the speaker. A speaker source of its own: not combined with a reference voice. |
 | `style_caption` | (v5) Description of the delivery. Works with any speaker source. |
@@ -568,7 +570,7 @@ voices/
 Each file discovered this way becomes a separate voice. The server does not infer
 that similarly named files belong to the same speaker.
 
-Reference voices can be supplied in four ways:
+Reference voices can be supplied in five ways:
 
 | Method | Single reference | Multiple references | Lifetime |
 | --- | --- | --- | --- |
@@ -576,6 +578,11 @@ Reference voices can be supplied in four ways:
 | Voice upload API | yes | no | Persistent; each upload creates or replaces one voice file. |
 | `voices/voices.json` alias | yes | yes | Persistent; use `ref_wavs` or `ref_latents` to group multiple files under one voice ID. |
 | Request-level `irodori.ref_wav` / `irodori.ref_wavs` | yes | yes | One request only; no voice is registered. |
+| Request-level `irodori.ref_file` (this fork) | yes | no | One request only; the file is sent in the request and removed when it ends. |
+
+`irodori.ref_file` accepts the same file types as the voice upload API (audio, `.pt`/`.pth`
+latents and `.speaker.safetensors`) up to 50 MiB. The file name is used only to determine
+the type. Larger files are rejected with HTTP 413.
 
 Paths passed directly in a request are resolved on the server, not on the client
 machine. They must be local paths visible to the server process; HTTP URLs are not
